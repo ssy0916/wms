@@ -10,6 +10,7 @@ from fastapi import APIRouter, Body
 from sqlalchemy import text
 
 from core.database import engine
+from core.exceptions import ApiError
 from core.response import fail, ok, table
 from core.stock import clean_text, exists, next_no, parse_int, row_dict
 
@@ -172,14 +173,18 @@ def insert_stock_freeze(data: dict = Body(...)):
         if qty > db_qty - frozen_qty:
             return fail(400, f"冻结数量不能超过当前可用数量{db_qty - frozen_qty}")
 
-        conn.execute(
+        # 原子条件更新：并发冻结不会突破可用库存，也不会让 frozen_qty > qty
+        result = conn.execute(
             text("""
-                UPDATE inventory SET frozen_qty = :frozen
+                UPDATE inventory SET frozen_qty = frozen_qty + :qty
                 WHERE warehouse_id = :w AND location_id = :l AND goods_id = :g AND batch_no = :b
+                  AND qty - frozen_qty >= :qty
             """),
-            {"frozen": frozen_qty + qty, "w": warehouse_id, "l": location_id,
+            {"qty": qty, "w": warehouse_id, "l": location_id,
              "g": goods_id, "b": batch_no or ""},
         )
+        if result.rowcount != 1:
+            return fail(400, "可用库存不足，冻结失败")
         freeze_no = next_no(conn, "stock_freeze", "freeze_no", "DJ")
         conn.execute(
             text("""
@@ -226,29 +231,31 @@ def unfreeze_stock_freeze(data: dict = Body(...)):
         inv = _get_inventory(conn, warehouse_id, location_id, goods_id, batch_no)
         if not inv:
             return fail(400, "冻结维度对应的库存记录不存在")
-        frozen_qty = int(inv[2] or 0)
-        if frozen_qty < this_qty:
-            return fail(400, "库存冻结数量不足，数据可能异常")
-
-        conn.execute(
+        result = conn.execute(
             text("""
-                UPDATE inventory SET frozen_qty = :frozen
+                UPDATE inventory SET frozen_qty = frozen_qty - :qty
                 WHERE warehouse_id = :w AND location_id = :l AND goods_id = :g AND batch_no = :b
+                  AND frozen_qty >= :qty
             """),
-            {"frozen": frozen_qty - this_qty, "w": warehouse_id, "l": location_id,
+            {"qty": this_qty, "w": warehouse_id, "l": location_id,
              "g": goods_id, "b": batch_no or ""},
         )
+        if result.rowcount != 1:
+            return fail(400, "库存冻结数量不足，数据可能异常")
+
         total_unfreeze = already + this_qty
         status = 1 if total_unfreeze == qty else 0
-        conn.execute(
+        result = conn.execute(
             text("""
                 UPDATE stock_freeze
                 SET unfreeze_qty = :total, status = :status,
                     unfreeze_by = :operator, unfreeze_time = :now
-                WHERE freeze_id = :id AND status = 0
+                WHERE freeze_id = :id AND status = 0 AND qty - unfreeze_qty >= :qty
             """),
-            {"total": total_unfreeze, "status": status,
+            {"qty": this_qty, "total": total_unfreeze, "status": status,
              "operator": str(data.get("unfreezeBy") or "admin"),
              "now": datetime.now(), "id": freeze_id},
         )
+        if result.rowcount != 1:
+            raise ApiError("冻结记录状态已变更，请勿重复提交", 409)  # 回滚已扣减的 frozen_qty
     return ok(msg="解冻成功")

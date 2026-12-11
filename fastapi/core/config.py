@@ -38,6 +38,13 @@ class Settings(BaseSettings):
     # API 文档
     docs_enabled: bool  # 是否开启接口文档页(/docs, /redoc, /openapi.json)
 
+    # 跨域白名单（逗号分隔；生产环境收紧为实际前端域名）
+    cors_allow_origins: str = "http://localhost:90,http://127.0.0.1:90"
+
+    # Agent 可靠性（带默认值，可不写在 .env 中）
+    agent_chat_timeout_seconds: int = 120  # 单轮 SSE 对话总超时(秒)
+    agent_max_steps: int = 80              # 单轮对话最大步骤数，防 LLM 死循环
+
     # 上传文件基础路径
     profile: str  # 上传文件根目录(头像/通用上传都存放于此)
 

@@ -146,6 +146,10 @@ def query_inventory_log(goods_name: str = "", biz_no: str = "", days: int = 30) 
         biz_no: 业务单号(精确匹配), 留空则按天数范围查
         days: 查询最近多少天的流水, 默认30天
     """
+    try: # 边界钳制：避免非法/超大天数导致 timedelta 溢出
+        days = max(1, min(int(days), 365))
+    except (TypeError, ValueError, OverflowError):
+        days = 30
     with SessionLocal() as db: # 自建会话
         stmt = (
             select(InventoryLog, Goods, Warehouse)

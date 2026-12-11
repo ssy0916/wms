@@ -8,6 +8,7 @@
 """
 
 import copy
+import logging
 import os
 import signal
 from contextlib import asynccontextmanager
@@ -18,12 +19,17 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from starlette.concurrency import run_in_threadpool
 from uvicorn.config import LOGGING_CONFIG as UVICORN_LOGGING_CONFIG
 
 from core.config import settings
 from core.database import engine
-from core.exceptions import ApiError, AuthError
+from core.deps import get_login_user
+from core.exceptions import ApiError, AuthError, ForbiddenError
+from models.user import ROLE_ADMIN
 from routers import ALL_ROUTERS
+
+logger = logging.getLogger("wms")
 
 os.system("")  # Windows 旧控制台启用 ANSI 颜色支持（PyCharm/新终端下无副作用）
 
@@ -80,10 +86,36 @@ app = FastAPI(
     openapi_url="/openapi.json" if settings.docs_enabled else None,
 )
 
-# 跨域配置：全放开
+# ==================== 统一认证/鉴权中间件 ====================
+_WRITE_METHODS = {"POST", "PUT", "DELETE", "PATCH"}
+
+
+@app.middleware("http")
+async def rbac_middleware(request: Request, call_next):
+    """
+    /wms/* 业务接口统一鉴权：
+    - 未携带/携带非法或过期令牌 -> HTTP 401；
+    - 普通用户执行写操作(POST/PUT/DELETE/PATCH) -> HTTP 403（角色仅 admin/user，user 只读）。
+    /agent/* 由各端点的 LoginUserDep 自行校验；/auth/login、文档页等公开。
+    """
+    path = request.url.path
+    if request.method != "OPTIONS" and path.startswith("/wms"):
+        try:
+            login_user = await run_in_threadpool(get_login_user, request)
+        except AuthError as e:
+            return JSONResponse(status_code=401, content={"code": 401, "msg": e.msg})
+        if request.method in _WRITE_METHODS and login_user.role != ROLE_ADMIN:
+            return JSONResponse(
+                status_code=403,
+                content={"code": 403, "msg": "该操作需要管理员权限"},
+            )
+    return await call_next(request)
+
+
+# 跨域配置（白名单来自 .env，最后注册以包住鉴权中间件）
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=".*",
+    allow_origins=[origin.strip() for origin in settings.cors_allow_origins.split(",") if origin.strip()],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -98,6 +130,12 @@ async def auth_error_handler(request: Request, exc: AuthError):
     return JSONResponse(status_code=401, content={"code": 401, "msg": exc.msg})
 
 
+@app.exception_handler(ForbiddenError)
+async def forbidden_error_handler(request: Request, exc: ForbiddenError):
+    """已登录但角色不足：HTTP 403 + {code: 403, msg}。"""
+    return JSONResponse(status_code=403, content={"code": 403, "msg": exc.msg})
+
+
 @app.exception_handler(ApiError)
 async def api_error_handler(request: Request, exc: ApiError):
     """业务异常（越权/资源不存在等）：HTTP 200 + {code, msg}，由前端按 code 提示。"""
@@ -106,8 +144,9 @@ async def api_error_handler(request: Request, exc: ApiError):
 
 @app.exception_handler(Exception)
 async def fallback_error_handler(request: Request, exc: Exception):
-    """兜底异常：HTTP 500 + {code: 500, msg}，未处理异常的最后防线。"""
-    return JSONResponse(status_code=500, content={"code": 500, "msg": str(exc) or "操作失败"})
+    """兜底异常：HTTP 500 + {code: 500, msg}，未处理异常的最后防线（记录服务端日志）。"""
+    logger.exception("未处理异常 %s %s: %s", request.method, request.url.path, exc)
+    return JSONResponse(status_code=500, content={"code": 500, "msg": "服务器内部错误，请稍后重试"})
 
 
 # ==================== 路由注册 ====================

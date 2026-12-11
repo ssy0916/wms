@@ -24,6 +24,11 @@ export default defineConfig({
           if (accept.includes('text/html')) return req.url
         },
       },
+      // 认证接口（FastAPI 路由前缀 /auth，与后端 routers/auth.py 对齐）
+      '/auth': {
+        target: 'http://localhost:8000',
+        changeOrigin: true,
+      },
       // Agent 多智能体接口（FastAPI 路由前缀 /agent，与后端 routers/agent.py 对齐）
       '/agent': {
         target: 'http://localhost:8000',

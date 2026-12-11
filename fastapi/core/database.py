@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
@@ -20,6 +20,14 @@ database_url = URL.create(
 )
 
 engine = create_engine(database_url, pool_pre_ping=True)
+
+
+@event.listens_for(engine, "connect")
+def _set_lock_timeout(dbapi_conn, _):
+    """并发单据/库存争抢行锁时快速失败，避免 web 请求长时间挂起。"""
+    with dbapi_conn.cursor() as cursor:
+        cursor.execute("SET SESSION innodb_lock_wait_timeout = 5")
+
 
 # session工厂: agent工具内用 with SessionLocal() as db 自建会话, 退出时自动关闭
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)

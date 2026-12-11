@@ -4,6 +4,7 @@ from fastapi import APIRouter, Body
 from sqlalchemy import bindparam, text
 
 from core.database import engine
+from core.exceptions import ApiError
 from core.response import fail, ok, table
 from core.stock import (
     change_inventory, clean_text, exists, next_no, page_params,
@@ -306,19 +307,17 @@ def delete_stock_out(stock_out_ids: str):
 
 
 def _change_status(stock_out_id, target, allowed, action):
+    """状态流转使用条件更新 + rowcount 校验，并发重复提交只会成功一次。"""
     with engine.begin() as conn:
-        row = conn.execute(
-            text("SELECT status FROM stock_out WHERE stock_out_id = :id"),
-            {"id": stock_out_id},
-        ).fetchone()
-        if not row:
-            return fail(400, "出库单不存在")
-        if row[0] not in allowed:
-            return fail(400, f"当前状态不允许{action}")
-        conn.execute(
-            text("UPDATE stock_out SET status = :status WHERE stock_out_id = :id"),
-            {"status": target, "id": stock_out_id},
+        result = conn.execute(
+            text("""
+                UPDATE stock_out SET status = :status
+                WHERE stock_out_id = :id AND status IN :allowed
+            """).bindparams(bindparam("allowed", expanding=True)),
+            {"status": target, "id": stock_out_id, "allowed": list(allowed)},
         )
+        if result.rowcount != 1:
+            return fail(400, f"出库单不存在或当前状态不允许{action}")
     return ok(msg=f"{action}成功")
 
 
@@ -339,14 +338,22 @@ def cancel_stock_out(stock_out_id: int):
 
 @router.put("/executeStockOut/{stock_out_id}")
 def execute_stock_out(stock_out_id: int):
+    """
+    执行出库：FOR UPDATE 锁住单据行保证同一单不会并发执行；
+    库存扣减使用原子条件更新，任一条失败抛 ApiError 触发整体回滚；
+    状态更新带 status=2 条件并校验影响行数，保证幂等。
+    """
     with engine.begin() as conn:
         master = conn.execute(
-            text("SELECT stock_out_id, stock_out_no, warehouse_id, status FROM stock_out WHERE stock_out_id = :id"),
+            text("""
+                SELECT stock_out_no, warehouse_id, status
+                FROM stock_out WHERE stock_out_id = :id FOR UPDATE
+            """),
             {"id": stock_out_id},
         ).fetchone()
         if not master:
             return fail(400, "出库单不存在")
-        if master[3] != 2:
+        if master[2] != 2:
             return fail(400, "只有已审核的出库单可以执行出库")
         items = conn.execute(
             text("SELECT goods_id, qty, batch_no, location_id FROM stock_out_item WHERE stock_out_id = :id"),
@@ -354,28 +361,21 @@ def execute_stock_out(stock_out_id: int):
         ).fetchall()
         if not items:
             return fail(400, "出库单没有明细")
-        # 先整体校验库存，避免部分扣减后发现库存不足
-        for item in items:
-            params = {"w": master[2], "l": item[3], "g": item[0], "b": item[2] or ""}
-            qty = conn.execute(
-                text("""
-                    SELECT qty FROM inventory
-                    WHERE warehouse_id = :w AND location_id = :l
-                      AND goods_id = :g AND batch_no = :b
-                """),
-                params,
-            ).scalar()
-            if (qty or 0) < int(item[1]):
-                return fail(400, "库存不足，无法完成出库")
         for item in items:
             success, message = change_inventory(
-                conn, master[2], item[3], item[0], item[2],
-                -int(item[1]), 2, master[1],
+                conn, master[1], item[3], item[0], item[2],
+                -int(item[1]), 2, master[0],
             )
             if not success:
-                return fail(400, f"出库失败：{message}")
-        conn.execute(
-            text("UPDATE stock_out SET status = 3 WHERE stock_out_id = :id"),
+                # 抛异常而非 return fail()，否则 with engine.begin() 会提交已扣减的明细
+                raise ApiError(f"出库失败：{message}", 400)
+        result = conn.execute(
+            text("""
+                UPDATE stock_out SET status = 3
+                WHERE stock_out_id = :id AND status = 2
+            """),
             {"id": stock_out_id},
         )
+        if result.rowcount != 1:
+            raise ApiError("单据状态已变更，请勿重复提交", 400)
     return ok(msg="出库成功")

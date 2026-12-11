@@ -100,6 +100,14 @@ FREEZE_STATUS_LABELS = {
 }
 
 
+def _safe_days(days, default: int = 30, maximum: int = 365) -> int:
+    """LLM 传入的天数边界钳制：0=不限，最大 365 天，非法值回退默认值。"""
+    try:
+        return max(0, min(int(days), maximum))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def _next_order_no(db, no_column, prefix: str) -> str:
     """
     生成单据编号: prefix(含日期) + 4位流水, 取当日前缀下最大单号尾号+1
@@ -142,11 +150,15 @@ def _resolve_draft_items(db, warehouse, items_json: str, with_price: bool):
         return None, "明细 items_json 不是合法的 JSON，请按数组格式重传"
     if not isinstance(items, list) or not items: # 如果明细是空的，没有任何业务意义
         return None, "明细列表不能为空，至少需要一行商品明细"
+    if len(items) > 50: # 防止 LLM 一次性生成超大明细拖垮请求
+        return None, "明细最多 50 行，请分批创建草稿"
 
     rows = [] # 解析结果：每行已把商品名/库位编码换成数据库主键
     for idx, it in enumerate(items, 1): # 行号从1开始，报错时能指明第几行
         if not isinstance(it, dict) or not it.get("goods_name"): # 商品名是唯一定位商品的关键
             return None, f"第{idx}行缺少 goods_name(商品名称)，无法定位商品"
+        if len(str(it["goods_name"])) > 100: # 名称过长直接拒绝，避免模糊查询拼接超大 LIKE
+            return None, f"第{idx}行商品名称过长"
 
         # 商品: 模糊匹配必须唯一命中，否则把候选返让用户确定
         goods_list = _search_candidates(db, Goods, Goods.goods_name, Goods.goods_id, it["goods_name"])
@@ -174,8 +186,8 @@ def _resolve_draft_items(db, warehouse, items_json: str, with_price: bool):
             qty = int(it.get("qty")) # 强转成整数，小数会被截断由下面范围校验兜底
         except (TypeError, ValueError): # None/非数字字符串转不成整数
             return None, f"第{idx}行数量 qty 必须为正整数"
-        if qty <= 0:
-            return None, f"第{idx}行数量 qty 必须大于0"
+        if qty <= 0 or qty > 1_000_000: # 上下限钳制：防异常数量进入单据
+            return None, f"第{idx}行数量 qty 必须为 1~1000000 的整数"
 
         # 单价: 选填，如果明细中有，就统一两位小数
         price = None # 默认未填单价
@@ -192,7 +204,7 @@ def _resolve_draft_items(db, warehouse, items_json: str, with_price: bool):
             "location_code": location.location_code,  # 保留编码用于结果摘要展示
             "qty": qty,  # 正整数数量
             "price": price,  # 未填为 None(数据库存 NULL)
-            "batch_no": str(it.get("batch_no") or "").strip(),  # 批次选填，未填统一空串(与库存表约定一致)
+            "batch_no": str(it.get("batch_no") or "").strip()[:50],  # 批次选填，未填统一空串(限长50与表字段一致)
         })
 
     return rows, "" # 如果err为空字符串就代表全部解析成功
@@ -208,6 +220,7 @@ def query_stock_in(status: int = -1, keyword: str = "", days: int = 30) -> str:
         keyword: 关键词，模糊匹配入库单号/供应商名称/客户名称/仓库名称，留空不过滤
         days: 查询最近多少天创建的入库单，默认 30，0=不限时间
     """
+    days = _safe_days(days)  # 边界钳制，避免 timedelta 溢出
     with SessionLocal() as db: # 自建会话
         stmt = (
             select(StockIn, Warehouse, Supplier, Customer)
@@ -262,6 +275,7 @@ def query_stock_out(status: int = -1, keyword: str = "", days: int = 30) -> str:
         keyword: 关键词，模糊匹配出库单号/客户名称/仓库名称，留空不过滤
         days: 查询最近多少天创建的出库单，默认 30，0=不限时间
     """
+    days = _safe_days(days)  # 边界钳制，避免 timedelta 溢出
     with SessionLocal() as db: # 自建会话
         stmt = (
             select(StockOut, Warehouse, Customer)
@@ -312,7 +326,8 @@ def query_other_orders(order_type: str = "all", days: int = 30) -> str:
         order_type: 单据类型，move=移库单, adjust=调整单, check=盘点单, freeze=冻结单, all=四类各取最近10条
         days: 查询最近多少天创建的单据，默认 30，0=不限时间
     """
-    t = order_type.strip().lower() # 兼容 LLM 传大写/带空白
+    t = str(order_type or "").strip().lower()[:20] # 兼容 LLM 传大写/带空白，并限制长度
+    days = _safe_days(days) # 边界钳制，避免 timedelta 溢出
     since = datetime.now() - timedelta(days=days) if days > 0 else None # 时间下限(None=不限)
     result: dict = {} # 按类型分节汇总
 

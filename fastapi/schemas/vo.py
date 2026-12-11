@@ -26,9 +26,16 @@ class LoginUser(BaseModel):
     model_config = ConfigDict(extra="ignore")  # 忽略声明中多余字段(保证旧 token 兼容)
 
     userId: int | None = None  # 用户ID
+    role: str | None = None  # 角色(admin/user，回查用户表后的实时值)
     loginTime: int | None = None  # 登录时间(毫秒时间戳, 签发 token 时写入)
     expireTime: int | None = None  # 过期时间(毫秒时间戳, 签发 token 时写入)
     user: UserSnapshot | None = None  # 用户信息快照
+
+
+class LoginRequest(BaseModel):
+    """登录请求体"""
+    username: str = Field(..., min_length=1, max_length=50)  # 用户名
+    password: str = Field(..., min_length=1, max_length=100)  # 明文密码(仅传输，不入库)
 
 
 class ChatRequest(BaseModel):
@@ -36,4 +43,4 @@ class ChatRequest(BaseModel):
     仓储多Agent聊天请求体
     """
     sessionId: str = Field(..., min_length=1, max_length=64)  # 会话ID
-    message: str = Field(..., min_length=1)  # 用户发送的消息
+    message: str = Field(..., min_length=1, max_length=2000)  # 用户发送的消息(限长防滥用)

@@ -12,6 +12,7 @@
 
 # 标准库: 异步队列 / SSE JSON 序列化 / 高精度计时 / 落库时间
 import asyncio           # 统一事件队列(主管外层与专家内部事件的汇聚通道)
+import contextlib        # suppress: SSE 断开后清理后台任务时抑制取消异常
 import json              # SSE data 帧 JSON 序列化(ensure_ascii=False 保证中文原样)
 import time              # perf_counter 计算每步耗时与整轮总耗时
 from datetime import datetime  # assistant 消息落库时间
@@ -26,6 +27,7 @@ from sqlalchemy import delete, func, select, update  # 删除语句 / 计数列 
 from agent.agents import build_main_agent      # 调度主管构建工厂(闭包捕获本轮事件队列)
 from agent.registry import AGENTS, AGENT_MAP   # 团队清单 / 标识->中文名映射
 from core.common import fmt_dt                 # datetime -> 'yyyy-MM-dd HH:mm:ss' 字符串
+from core.config import settings               # Agent 超时/最大步数配置
 from core.database import SessionLocal         # Session 工厂(SSE 生成器内自建短会话)
 from core.deps import DbDep, LoginUserDep      # 请求级数据库会话 / 登录校验依赖别名
 from core.exceptions import ApiError           # 业务异常(越权/会话不存在)
@@ -94,6 +96,7 @@ async def stream_chat(session_id: str, messages: list):
 
     task = asyncio.create_task(_consume_main())
     start = time.perf_counter()
+    deadline = start + settings.agent_chat_timeout_seconds  # 整轮对话绝对截止时间
     seq = 0
     steps_map: dict[int, dict] = {}               # seq -> 步骤最终态
     key_seq: dict[str, int] = {}                  # 专家事件步骤键 -> seq
@@ -121,7 +124,18 @@ async def stream_chat(session_id: str, messages: list):
 
     try:
         while True:
-            evt = await events.get()              # 从统一队列取事件(专家事件与主管外层事件混杂)
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:                    # 总超时：终止本轮，避免 SSE 永久挂起
+                yield _sse_frame("error", {"msg": "Agent 执行超时，请缩短问题后重试"})
+                return
+            try:
+                evt = await asyncio.wait_for(events.get(), timeout=remaining)
+            except asyncio.TimeoutError:
+                yield _sse_frame("error", {"msg": "Agent 执行超时，请缩短问题后重试"})
+                return
+            if seq >= settings.agent_max_steps:   # 最大步数：防 LLM 反复调用工具形成死循环
+                yield _sse_frame("error", {"msg": "Agent 步骤数超限，已终止本轮对话"})
+                return
             if evt.get("outer"):                  # 主管外层事件: 去掉外层标记还原 payload
                 evt.pop("outer")
 
@@ -209,7 +223,10 @@ async def stream_chat(session_id: str, messages: list):
         yield _sse_frame("done", {"duration": round(time.perf_counter() - start, 2),
                                   "agents": involved, "toolCalls": tool_calls})
     finally:
-        task.cancel()                              # 断开或异常时终止后台主管流任务
+        # 客户端 SSE 断开(GeneratorExit)或异常时，取消后台主管流并等待其退出，避免残留任务/连接
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.gather(task, return_exceptions=True)
 
 
 # ================ 接口 ==================

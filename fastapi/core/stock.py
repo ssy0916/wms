@@ -108,35 +108,48 @@ def write_log(conn, biz_type, biz_no, warehouse_id, location_id, goods_id,
 def change_inventory(conn, warehouse_id, location_id, goods_id, batch_no,
                      change_qty, biz_type, biz_no, operator="admin"):
     """
-    变更库存并写流水。change_qty 可正可负；库存不足时返回 (False, 提示)。
+    原子变更库存并写流水（调用方必须处于事务中，如 engine.begin()）。
+
+    可靠性保证：
+    - 扣减使用「条件 UPDATE + rowcount 校验」：可用量 = qty - frozen_qty，
+      条件在数据库内原子判定，并发扣减不会超卖，冻结库存不会被出库；
+    - 增加使用 INSERT ... ON DUPLICATE KEY UPDATE 原子累加，行不存在时并发插入不冲突；
+    - 行锁由 UPDATE 持有到事务提交，随后读变动后数量写流水，流水与库存同一事务；
+    - 任一步异常由调用方事务整体回滚（调用方不得在部分变更后 return fail()）。
     返回 (成功与否, 变动后数量或错误信息)。
     """
     batch_no = batch_no or ""
-    before = current_qty(conn, warehouse_id, location_id, goods_id, batch_no)
-    after = before + change_qty
-    if after < 0:
-        return False, "库存不足，无法完成操作"
-
-    if before == 0:
+    params = {
+        "w": warehouse_id, "l": location_id, "g": goods_id,
+        "b": batch_no, "delta": change_qty,
+    }
+    if change_qty < 0:
+        result = conn.execute(
+            text("""
+                UPDATE inventory
+                SET qty = qty + :delta
+                WHERE warehouse_id = :w AND location_id = :l
+                  AND goods_id = :g AND batch_no = :b
+                  AND qty - frozen_qty + :delta >= 0
+            """),
+            params,
+        )
+        if result.rowcount != 1:
+            return False, "可用库存不足（冻结库存不可出库），无法完成操作"
+    else:
+        # 唯一键 uk_inv 保证并发新增/累加均落在同一行
         conn.execute(
             text("""
                 INSERT INTO inventory
                     (warehouse_id, location_id, goods_id, batch_no, qty, frozen_qty)
-                VALUES (:w, :l, :g, :b, :qty, 0)
+                VALUES (:w, :l, :g, :b, :delta, 0)
+                ON DUPLICATE KEY UPDATE qty = qty + :delta
             """),
-            {"w": warehouse_id, "l": location_id, "g": goods_id,
-             "b": batch_no, "qty": after},
+            params,
         )
-    else:
-        conn.execute(
-            text("""
-                UPDATE inventory SET qty = :qty
-                WHERE warehouse_id = :w AND location_id = :l
-                  AND goods_id = :g AND batch_no = :b
-            """),
-            {"qty": after, "w": warehouse_id, "l": location_id,
-             "g": goods_id, "b": batch_no},
-        )
+
+    after = current_qty(conn, warehouse_id, location_id, goods_id, batch_no)
+    before = after - change_qty
     write_log(conn, biz_type, biz_no, warehouse_id, location_id, goods_id,
               batch_no, before, change_qty, after)
     return True, after

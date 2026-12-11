@@ -1,6 +1,6 @@
 """路由汇总：新增模块只需在此加入 ALL_ROUTERS，main.py 无需改动。"""
 
-from . import agent, index
+from . import agent, auth, index
 from .area import router as area_router
 from .category import router as category_router
 from .customer import router as customer_router
@@ -17,6 +17,7 @@ from .stock_freeze import router as stock_freeze_router
 
 ALL_ROUTERS = [
     index.router,
+    auth.router,
     supplier_router,
     customer_router,
     category_router,

@@ -1,5 +1,10 @@
 <script setup>
+import { computed } from 'vue'
 import { useRouter } from 'vue-router'
+import { getUserInfo, removeToken } from '@/utils/auth'
+
+const userInfo = getUserInfo()
+const displayName = computed(() => userInfo.userName || '用户')
 
 defineProps({
   active: {
@@ -11,7 +16,7 @@ defineProps({
 const router = useRouter()
 
 function logout() {
-  localStorage.removeItem('wms_logged_in')
+  removeToken()
   router.push('/login')
 }
 </script>
@@ -110,14 +115,14 @@ function logout() {
     </nav>
 
     <div class="account-area">
-      <span class="welcome">您好: admin</span>
+      <span class="welcome">您好: {{ displayName }}</span>
       <button class="logout-button" type="button" @click="logout">
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <path d="M10 4H4v16h6M14 8l4 4-4 4M8 12h10" />
         </svg>
         退出登录
       </button>
-      <span class="avatar" title="admin">
+      <span class="avatar" :title="displayName">
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <circle cx="12" cy="8" r="4" />
           <path d="M4 21a8 8 0 0 1 16 0" />

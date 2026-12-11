@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import { getToken } from '@/utils/auth'
 
 import LoginView from '../views/LoginView.vue'
 import IndexView from '../views/IndexView.vue'
@@ -49,7 +50,7 @@ const router = createRouter({
 })
 
 router.beforeEach((to) => {
-  const loggedIn = localStorage.getItem('wms_logged_in') === 'true'
+  const loggedIn = Boolean(getToken())
 
   if (to.meta.requiresAuth && !loggedIn) {
     return '/login'

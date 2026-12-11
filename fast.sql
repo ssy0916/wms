@@ -308,7 +308,10 @@ CREATE TABLE `inventory` (
   `update_time` datetime NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最后变动时间(数据库自动维护)',
   PRIMARY KEY (`inventory_id`) USING BTREE,
   UNIQUE INDEX `uk_inv` (`warehouse_id` ASC, `location_id` ASC, `goods_id` ASC, `batch_no` ASC) USING BTREE,
-  INDEX `idx_inv_goods` (`goods_id` ASC) USING BTREE
+  INDEX `idx_inv_goods` (`goods_id` ASC) USING BTREE,
+  CONSTRAINT `chk_inv_qty_nonneg` CHECK (`qty` >= 0),
+  CONSTRAINT `chk_inv_frozen_nonneg` CHECK (`frozen_qty` >= 0),
+  CONSTRAINT `chk_inv_frozen_le_qty` CHECK (`frozen_qty` <= `qty`)
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_bin COMMENT = '实时库存' ROW_FORMAT = DYNAMIC;
 
 -- ----------------------------
@@ -329,7 +332,9 @@ CREATE TABLE `inventory_log` (
   `create_time` datetime NULL DEFAULT CURRENT_TIMESTAMP COMMENT '操作时间',
   PRIMARY KEY (`log_id`) USING BTREE,
   INDEX `idx_log_goods_time` (`goods_id` ASC, `create_time` ASC) USING BTREE,
-  INDEX `idx_log_biz_no` (`biz_no` ASC) USING BTREE
+  INDEX `idx_log_biz_no` (`biz_no` ASC) USING BTREE,
+  CONSTRAINT `chk_log_before_nonneg` CHECK (`before_qty` >= 0),
+  CONSTRAINT `chk_log_after_nonneg` CHECK (`after_qty` >= 0)
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_bin COMMENT = '库存流水' ROW_FORMAT = DYNAMIC;
 
 -- ----------------------------
@@ -622,3 +627,25 @@ INSERT INTO `stock_check` (`check_no`, `scope`, `warehouse_id`, `goods_ids`, `to
 INSERT INTO `stock_check_item` (`check_id`, `goods_id`, `location_id`, `batch_no`, `book_qty`, `actual_qty`, `diff_qty`) VALUES
 (1, 3, 2, '', 265, 260, -5),
 (2, 18, 8, '', 175, 180, 5);
+
+-- ============================================================
+-- 认证用户表（密码为 bcrypt 哈希，初始密码 admin/admin123、user/user123）
+-- 角色：admin 管理员（读写） / user 普通用户（只读）
+-- ============================================================
+DROP TABLE IF EXISTS `sys_user`;
+CREATE TABLE `sys_user` (
+  `user_id` bigint NOT NULL AUTO_INCREMENT COMMENT '用户ID',
+  `username` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT '用户名',
+  `password_hash` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT '密码哈希(bcrypt)',
+  `role` varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'user' COMMENT '角色(admin/user)',
+  `status` tinyint NOT NULL DEFAULT 1 COMMENT '状态(0停用 1启用)',
+  `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`user_id`) USING BTREE,
+  UNIQUE KEY `uk_sys_user_name` (`username`) USING BTREE,
+  KEY `idx_sys_user_role` (`role`) USING BTREE
+) ENGINE=InnoDB CHARACTER SET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='系统用户' ROW_FORMAT=DYNAMIC;
+
+INSERT INTO `sys_user` (`user_id`, `username`, `password_hash`, `role`, `status`) VALUES
+(1, 'admin', '$2b$12$.k34Kqs9nsuILLm.8QgceO/g1DkJU8eNeRB/G5MLKlx26elKNUpFK', 'admin', 1),
+(2, 'user',  '$2b$12$ivSMfMF5Jqe.MSBi.2QYQO7hUy7MKunwaVfQOnvrSjDL5AN/XB3uW', 'user', 1);

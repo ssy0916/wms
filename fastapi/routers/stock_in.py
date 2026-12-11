@@ -4,6 +4,7 @@ from fastapi import APIRouter, Body
 from sqlalchemy import bindparam, text
 
 from core.database import engine
+from core.exceptions import ApiError
 from core.response import fail, ok, table
 from core.stock import (
     change_inventory, clean_text, exists, next_no, page_params,
@@ -333,19 +334,17 @@ def delete_stock_in(stock_in_ids: str):
 
 
 def _change_status(stock_in_id, target, allowed, action):
+    """状态流转使用条件更新 + rowcount 校验，并发重复提交只会成功一次。"""
     with engine.begin() as conn:
-        row = conn.execute(
-            text("SELECT status, stock_in_no FROM stock_in WHERE stock_in_id = :id"),
-            {"id": stock_in_id},
-        ).fetchone()
-        if not row:
-            return fail(400, "入库单不存在")
-        if row[0] not in allowed:
-            return fail(400, f"当前状态不允许{action}")
-        conn.execute(
-            text("UPDATE stock_in SET status = :status WHERE stock_in_id = :id"),
-            {"status": target, "id": stock_in_id},
+        result = conn.execute(
+            text("""
+                UPDATE stock_in SET status = :status
+                WHERE stock_in_id = :id AND status IN :allowed
+            """).bindparams(bindparam("allowed", expanding=True)),
+            {"status": target, "id": stock_in_id, "allowed": list(allowed)},
         )
+        if result.rowcount != 1:
+            return fail(400, f"入库单不存在或当前状态不允许{action}")
     return ok(msg=f"{action}成功")
 
 
@@ -372,14 +371,21 @@ def cancel_stock_in(stock_in_id: int):
 
 @router.put("/executeStockIn/{stock_in_id}")
 def execute_stock_in(stock_in_id: int):
+    """
+    执行入库：FOR UPDATE 锁单 + 原子库存累加 + 条件状态更新（幂等）。
+    异常一律抛出触发整体回滚，避免部分明细已入库而单据未变状态。
+    """
     with engine.begin() as conn:
         master = conn.execute(
-            text("SELECT stock_in_id, stock_in_no, warehouse_id, status FROM stock_in WHERE stock_in_id = :id"),
+            text("""
+                SELECT stock_in_no, warehouse_id, status
+                FROM stock_in WHERE stock_in_id = :id FOR UPDATE
+            """),
             {"id": stock_in_id},
         ).fetchone()
         if not master:
             return fail(400, "入库单不存在")
-        if master[3] != 2:
+        if master[2] != 2:
             return fail(400, "只有已审核的入库单可以执行入库")
         items = conn.execute(
             text("SELECT goods_id, qty, batch_no, location_id FROM stock_in_item WHERE stock_in_id = :id"),
@@ -389,13 +395,18 @@ def execute_stock_in(stock_in_id: int):
             return fail(400, "入库单没有明细")
         for item in items:
             success, message = change_inventory(
-                conn, master[2], item[3], item[0], item[2],
-                int(item[1]), 1, master[1],
+                conn, master[1], item[3], item[0], item[2],
+                int(item[1]), 1, master[0],
             )
             if not success:
-                return fail(400, f"入库失败：{message}")
-        conn.execute(
-            text("UPDATE stock_in SET status = 3 WHERE stock_in_id = :id"),
+                raise ApiError(f"入库失败：{message}", 400)
+        result = conn.execute(
+            text("""
+                UPDATE stock_in SET status = 3
+                WHERE stock_in_id = :id AND status = 2
+            """),
             {"id": stock_in_id},
         )
+        if result.rowcount != 1:
+            raise ApiError("单据状态已变更，请勿重复提交", 400)
     return ok(msg="入库成功")

@@ -4,6 +4,7 @@ from fastapi import APIRouter, Body
 from sqlalchemy import bindparam, text
 
 from core.database import engine
+from core.exceptions import ApiError
 from core.response import fail, ok, table
 from core.stock import (
     change_inventory, clean_text, current_qty, exists, next_no,
@@ -422,7 +423,8 @@ def transfer_stock(data: dict = Body(...)):
             4, no, str(data.get("createBy") or "admin"),
         )
         if not success:
-            return fail(400, message)
+            # 源库位已扣减，必须抛异常让整体回滚（return fail 会被 engine.begin() 提交）
+            raise ApiError(f"移库失败：{message}", 400)
         conn.execute(
             text("""
                 INSERT INTO stock_move
@@ -640,7 +642,8 @@ def submit_stock_check(data: dict = Body(...)):
                     5, master[1], operator,
                 )
                 if not success:
-                    return fail(400, f"盘点调整失败：{message}")
+                    # 前面明细可能已调整，抛异常触发整体回滚
+                    raise ApiError(f"盘点调整失败：{message}", 400)
             conn.execute(
                 text("""
                     UPDATE stock_check_item

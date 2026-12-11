@@ -1,46 +1,36 @@
 <script setup>
 import { reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
+import { login } from '@/api/auth'
+import { setToken, setUserInfo } from '@/utils/auth'
 
 const router = useRouter()
 const form = reactive({ username: '', password: '' })
 const showPassword = ref(false)
 const errorMessage = ref('')
+const loading = ref(false)
 
-// 内置账号：手动登录与一键登录共用
-const QUICK_ACCOUNT = { username: 'xiaoming', password: '123456' }
-const accounts = [
-  { username: 'admin', password: 'admin' },
-  QUICK_ACCOUNT,
-  { username: 'warehouse_admin', password: '123456' },
-  { username: 'auditor', password: '123456' },
-]
-
-function doLogin(username, password) {
+async function loginSubmit() {
   errorMessage.value = ''
-
-  const matched = accounts.some(
-    (account) => account.username === username.trim() && account.password === password
-  )
-  if (matched) {
-    localStorage.setItem('wms_logged_in', 'true')
-    localStorage.setItem('wms_user', username.trim())
-    router.push('/index')
+  if (!form.username.trim() || !form.password) {
+    errorMessage.value = '请输入用户名和密码'
     return
   }
-
-  errorMessage.value = '用户名或密码错误'
-}
-
-function login() {
-  doLogin(form.username, form.password)
-}
-
-// 一键登录：自动填入默认账号并登录
-function quickLogin() {
-  form.username = QUICK_ACCOUNT.username
-  form.password = QUICK_ACCOUNT.password
-  doLogin(form.username, form.password)
+  loading.value = true
+  try {
+    const { data } = await login(form.username.trim(), form.password)
+    if (data?.code === 200 && data.data?.token) {
+      setToken(data.data.token)
+      setUserInfo(data.data.user)
+      router.push('/index')
+    } else {
+      errorMessage.value = data?.msg || '登录失败，请稍后重试'
+    }
+  } catch (error) {
+    errorMessage.value = error.response?.data?.msg || '网络异常，请稍后重试'
+  } finally {
+    loading.value = false
+  }
 }
 </script>
 
@@ -52,7 +42,7 @@ function quickLogin() {
         <p>请输入您的登录信息</p>
       </div>
 
-      <form class="login-form" @submit.prevent="login">
+      <form class="login-form" @submit.prevent="loginSubmit">
         <label class="field-label" for="username">用户名</label>
         <div class="input-wrap">
           <svg class="input-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -100,14 +90,10 @@ function quickLogin() {
         </div>
 
         <p class="login-error" aria-live="polite">{{ errorMessage }}</p>
-        <button class="login-button" type="submit">登&nbsp;&nbsp;录</button>
-        <div class="quick-login-divider"><span>或使用默认账号</span></div>
-        <button class="quick-login-button" type="button" @click="quickLogin">
-          一键登录（xiaoming）
+        <button class="login-button" type="submit" :disabled="loading">
+          {{ loading ? '登录中…' : '登 录' }}
         </button>
       </form>
-
-      <p class="register-tip">还没有账户？ <a href="#" @click.prevent>立即注册 →</a></p>
     </section>
   </main>
 </template>
