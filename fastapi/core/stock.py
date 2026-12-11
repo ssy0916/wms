@@ -1,0 +1,152 @@
+"""库存业务公共工具：单号生成、库存变更、流水记录与通用校验。"""
+
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+
+from sqlalchemy import text
+
+
+def parse_int(value, field_name="ID"):
+    """把前端传入的值解析为非负整数，返回 (是否成功, 值)。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return False, None
+    try:
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return False, None
+    if not number.is_finite() or number != number.to_integral_value() or number < 0:
+        return False, None
+    return True, int(number)
+
+
+def parse_signed_int(value, field_name="数量"):
+    """解析可正可负的整数。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return False, None
+    try:
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return False, None
+    if not number.is_finite() or number != number.to_integral_value():
+        return False, None
+    return True, int(number)
+
+
+def clean_text(value, field_name, max_length, required=False):
+    text_value = "" if value is None else str(value).strip()
+    if required and not text_value:
+        return None, f"{field_name}不能为空"
+    if len(text_value) > max_length:
+        return None, f"{field_name}长度不能超过{max_length}个字符"
+    return (text_value or None), None
+
+
+def row_dict(row):
+    return dict(row._mapping) if row is not None else None
+
+
+def next_no(conn, table, column, prefix):
+    """生成 前缀+yyyyMMdd+4位流水 的单号。"""
+    today = datetime.now().strftime("%Y%m%d")
+    pattern = f"{prefix}{today}%"
+    latest = conn.execute(
+        text(f"SELECT MAX({column}) FROM {table} WHERE {column} LIKE :pattern"),
+        {"pattern": pattern},
+    ).scalar()
+    sequence = 1
+    if latest:
+        tail = str(latest)[-4:]
+        if tail.isdigit():
+            sequence = int(tail) + 1
+    return f"{prefix}{today}{sequence:04d}"
+
+
+def exists(conn, table, id_column, value):
+    if value in (None, ""):
+        return False
+    return bool(
+        conn.execute(
+            text(f"SELECT COUNT(*) FROM {table} WHERE {id_column} = :value"),
+            {"value": value},
+        ).scalar()
+    )
+
+
+def current_qty(conn, warehouse_id, location_id, goods_id, batch_no=""):
+    row = conn.execute(
+        text("""
+            SELECT qty FROM inventory
+            WHERE warehouse_id = :w AND location_id = :l
+              AND goods_id = :g AND batch_no = :b
+        """),
+        {"w": warehouse_id, "l": location_id, "g": goods_id, "b": batch_no or ""},
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def write_log(conn, biz_type, biz_no, warehouse_id, location_id, goods_id,
+              batch_no, before_qty, change_qty, after_qty):
+    """写入库存流水（调用方需处于事务中）。"""
+    conn.execute(
+        text("""
+            INSERT INTO inventory_log
+                (biz_type, biz_no, warehouse_id, location_id, goods_id,
+                 batch_no, before_qty, change_qty, after_qty)
+            VALUES
+                (:biz_type, :biz_no, :w, :l, :g, :b,
+                 :before_qty, :change_qty, :after_qty)
+        """),
+        {
+            "biz_type": biz_type, "biz_no": biz_no,
+            "w": warehouse_id, "l": location_id, "g": goods_id,
+            "b": batch_no or "", "before_qty": before_qty,
+            "change_qty": change_qty, "after_qty": after_qty,
+        },
+    )
+
+
+def change_inventory(conn, warehouse_id, location_id, goods_id, batch_no,
+                     change_qty, biz_type, biz_no, operator="admin"):
+    """
+    变更库存并写流水。change_qty 可正可负；库存不足时返回 (False, 提示)。
+    返回 (成功与否, 变动后数量或错误信息)。
+    """
+    batch_no = batch_no or ""
+    before = current_qty(conn, warehouse_id, location_id, goods_id, batch_no)
+    after = before + change_qty
+    if after < 0:
+        return False, "库存不足，无法完成操作"
+
+    if before == 0:
+        conn.execute(
+            text("""
+                INSERT INTO inventory
+                    (warehouse_id, location_id, goods_id, batch_no, qty, frozen_qty)
+                VALUES (:w, :l, :g, :b, :qty, 0)
+            """),
+            {"w": warehouse_id, "l": location_id, "g": goods_id,
+             "b": batch_no, "qty": after},
+        )
+    else:
+        conn.execute(
+            text("""
+                UPDATE inventory SET qty = :qty
+                WHERE warehouse_id = :w AND location_id = :l
+                  AND goods_id = :g AND batch_no = :b
+            """),
+            {"qty": after, "w": warehouse_id, "l": location_id,
+             "g": goods_id, "b": batch_no},
+        )
+    write_log(conn, biz_type, biz_no, warehouse_id, location_id, goods_id,
+              batch_no, before, change_qty, after)
+    return True, after
+
+
+def parse_ids(value):
+    if not value:
+        return []
+    return [int(part) for part in str(value).split(",") if part.strip().isdigit()]
+
+
+def page_params(page_num, page_size):
+    return max(int(page_num or 1) - 1, 0) * max(int(page_size or 10), 1), max(int(page_size or 10), 1)
