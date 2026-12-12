@@ -44,3 +44,4 @@ class ChatRequest(BaseModel):
     """
     sessionId: str = Field(..., min_length=1, max_length=64)  # 会话ID
     message: str = Field(..., min_length=1, max_length=2000)  # 用户发送的消息(限长防滥用)
+    confirmations: list[str] = Field(default_factory=list)  # 已核验的人工确认令牌（草稿写工具需要）

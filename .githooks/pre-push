@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# 推送前回归：与 CI 同命令，避免“本地没跑测试就推送”。
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT/fastapi"
+
+PY=".venv/Scripts/python.exe"
+if [ ! -x "$PY" ]; then
+  PY="$(command -v python || true)"
+fi
+
+echo "[pre-push] pytest"
+PYTHONPATH=. "$PY" -m pytest tests -q

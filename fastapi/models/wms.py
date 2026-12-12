@@ -10,7 +10,7 @@ from decimal import Decimal  # 标准库：高精度小数(入库明细单价 Nu
 
 
 # 第三方：SQLAlchemy 列类型与 ORM 映射注解
-from sqlalchemy import BigInteger, Date, DateTime, Integer, Numeric, SmallInteger, String, func
+from sqlalchemy import BigInteger, Date, DateTime, Integer, Numeric, SmallInteger, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 
@@ -161,6 +161,8 @@ class StockIn(Base):
     create_by: Mapped[str | None] = mapped_column(String(64), default=None)  # 制单人
     create_time: Mapped[datetime | None] = mapped_column(DateTime, server_default=func.now())  # 创建时间
     remark: Mapped[str | None] = mapped_column(String(500), default=None)  # 备注
+    request_id: Mapped[str | None] = mapped_column(String(64), default=None)  # 幂等请求ID(唯一)
+    version: Mapped[int] = mapped_column(Integer, default=0)  # 乐观锁版本号
 
 
 class StockInItem(Base):
@@ -192,6 +194,8 @@ class StockOut(Base):
     create_by: Mapped[str | None] = mapped_column(String(64), default=None)  # 制单人
     create_time: Mapped[datetime | None] = mapped_column(DateTime, server_default=func.now())  # 创建时间(库端默认)
     remark: Mapped[str | None] = mapped_column(String(500), default=None)  # 备注
+    request_id: Mapped[str | None] = mapped_column(String(64), default=None)  # 幂等请求ID(唯一)
+    version: Mapped[int] = mapped_column(Integer, default=0)  # 乐观锁版本号
 
 
 class StockOutItem(Base):
@@ -294,3 +298,99 @@ class StockFreeze(Base):
     create_by: Mapped[str | None] = mapped_column(String(50), default=None)  # 冻结人
     create_time: Mapped[datetime | None] = mapped_column(DateTime, server_default=func.now())  # 冻结时间
     remark: Mapped[str | None] = mapped_column(String(500), default=None)  # 备注
+
+
+class IdempotencyRecord(Base):
+    """请求幂等记录：request_id 数据库唯一，事务内保存首次结果。"""
+    __tablename__ = "idempotency_record"
+
+    idem_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    request_id: Mapped[str] = mapped_column(String(64))
+    scope: Mapped[str] = mapped_column(String(64))
+    actor_id: Mapped[int] = mapped_column(BigInteger)
+    request_hash: Mapped[str] = mapped_column(String(64))
+    status: Mapped[int] = mapped_column(SmallInteger, default=0)  # 0处理中 1成功 2业务失败
+    response_json: Mapped[str | None] = mapped_column(Text, default=None)
+    resource_type: Mapped[str | None] = mapped_column(String(32), default=None)
+    resource_id: Mapped[int | None] = mapped_column(BigInteger, default=None)
+    version: Mapped[int] = mapped_column(Integer, default=0)
+    create_time: Mapped[datetime | None] = mapped_column(DateTime, server_default=func.now())
+    update_time: Mapped[datetime | None] = mapped_column(DateTime, server_default=func.now())
+
+
+class DocumentOperationLog(Base):
+    """单据操作记录：状态流转、版本变化、请求来源的 append-only 审计。"""
+    __tablename__ = "document_operation_log"
+
+    operation_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    document_type: Mapped[str] = mapped_column(String(32))
+    document_id: Mapped[int] = mapped_column(BigInteger)
+    document_no: Mapped[str] = mapped_column(String(50))
+    action: Mapped[str] = mapped_column(String(32))
+    from_status: Mapped[int | None] = mapped_column(SmallInteger, default=None)
+    to_status: Mapped[int | None] = mapped_column(SmallInteger, default=None)
+    version_before: Mapped[int] = mapped_column(Integer, default=0)
+    version_after: Mapped[int] = mapped_column(Integer, default=0)
+    actor_id: Mapped[int | None] = mapped_column(BigInteger, default=None)
+    actor_name: Mapped[str | None] = mapped_column(String(64), default=None)
+    request_id: Mapped[str | None] = mapped_column(String(64), default=None)
+    detail: Mapped[str | None] = mapped_column(String(500), default=None)
+    create_time: Mapped[datetime | None] = mapped_column(DateTime, server_default=func.now())
+
+
+class WarehouseInventory(Base):
+    """仓库级库存真相：warehouse_id + goods_id 唯一，统一报表/汇总/导出口径。"""
+    __tablename__ = "warehouse_inventory"
+
+    warehouse_inventory_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    warehouse_id: Mapped[int] = mapped_column(BigInteger)
+    goods_id: Mapped[int] = mapped_column(BigInteger)
+    qty: Mapped[int] = mapped_column(Integer, default=0)
+    frozen_qty: Mapped[int] = mapped_column(Integer, default=0)
+    update_time: Mapped[datetime | None] = mapped_column(DateTime, server_default=func.now())
+
+
+class MaterialAlias(Base):
+    """物料别名/规格映射：图片识别与语音录入的归一化依据。"""
+    __tablename__ = "material_alias"
+
+    alias_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    goods_id: Mapped[int] = mapped_column(BigInteger)
+    alias_name: Mapped[str] = mapped_column(String(100))
+    normalized_name: Mapped[str] = mapped_column(String(100))
+    source: Mapped[str] = mapped_column(String(32), default="manual")
+    create_by: Mapped[str | None] = mapped_column(String(64), default=None)
+    create_time: Mapped[datetime | None] = mapped_column(DateTime, server_default=func.now())
+
+
+class AiToolAudit(Base):
+    """AI 工具调用审计：记录真实用户身份、能力、判定与请求来源。"""
+    __tablename__ = "ai_tool_audit"
+
+    audit_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    user_id: Mapped[int | None] = mapped_column(BigInteger, default=None)
+    username: Mapped[str | None] = mapped_column(String(64), default=None)
+    session_id: Mapped[str | None] = mapped_column(String(64), default=None)
+    tool_name: Mapped[str] = mapped_column(String(64))
+    capability: Mapped[str] = mapped_column(String(64))
+    risk_level: Mapped[str] = mapped_column(String(16))
+    allowed: Mapped[int] = mapped_column(SmallInteger)
+    reason: Mapped[str | None] = mapped_column(String(255), default=None)
+    request_id: Mapped[str | None] = mapped_column(String(64), default=None)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, server_default=func.now())
+
+
+class AiConfirmation(Base):
+    """AI 低置信度人工确认令牌：按用户隔离，一次性使用。"""
+    __tablename__ = "ai_confirmation"
+
+    confirm_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    confirm_token: Mapped[str] = mapped_column(String(64))
+    user_id: Mapped[int] = mapped_column(BigInteger)
+    session_id: Mapped[str | None] = mapped_column(String(64), default=None)
+    capability: Mapped[str] = mapped_column(String(64))
+    payload_hash: Mapped[str] = mapped_column(String(64))
+    confidence: Mapped[Decimal | None] = mapped_column(Numeric(5, 4), default=0)
+    status: Mapped[int] = mapped_column(SmallInteger, default=0)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, server_default=func.now())

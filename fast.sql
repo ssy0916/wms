@@ -267,8 +267,11 @@ CREATE TABLE `stock_in` (
   `create_by` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL DEFAULT NULL COMMENT '制单人',
   `create_time` datetime NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   `remark` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL DEFAULT NULL COMMENT '备注',
+  `request_id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL DEFAULT NULL COMMENT '幂等请求ID(客户端重试必须复用)',
+  `version` int NOT NULL DEFAULT 0 COMMENT '乐观锁版本号(每次状态/内容变更+1)',
   PRIMARY KEY (`stock_in_id`) USING BTREE,
   UNIQUE INDEX `uk_stock_in_no` (`stock_in_no` ASC) USING BTREE,
+  UNIQUE INDEX `uk_stock_in_request_id` (`request_id` ASC) USING BTREE,
   INDEX `idx_stock_in_warehouse` (`warehouse_id` ASC) USING BTREE,
   INDEX `idx_stock_in_status` (`status` ASC) USING BTREE
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_bin COMMENT = '入库单' ROW_FORMAT = DYNAMIC;
@@ -332,6 +335,7 @@ CREATE TABLE `inventory_log` (
   `create_time` datetime NULL DEFAULT CURRENT_TIMESTAMP COMMENT '操作时间',
   PRIMARY KEY (`log_id`) USING BTREE,
   INDEX `idx_log_goods_time` (`goods_id` ASC, `create_time` ASC) USING BTREE,
+  INDEX `idx_log_wh_goods_time` (`warehouse_id` ASC, `goods_id` ASC, `create_time` ASC) USING BTREE,
   INDEX `idx_log_biz_no` (`biz_no` ASC) USING BTREE,
   CONSTRAINT `chk_log_before_nonneg` CHECK (`before_qty` >= 0),
   CONSTRAINT `chk_log_after_nonneg` CHECK (`after_qty` >= 0)
@@ -386,8 +390,11 @@ CREATE TABLE `stock_out` (
   `create_by` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL DEFAULT NULL COMMENT '制单人',
   `create_time` datetime NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间(库端默认)',
   `remark` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL DEFAULT NULL COMMENT '备注',
+  `request_id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL DEFAULT NULL COMMENT '幂等请求ID(客户端重试必须复用)',
+  `version` int NOT NULL DEFAULT 0 COMMENT '乐观锁版本号(每次状态/内容变更+1)',
   PRIMARY KEY (`stock_out_id`) USING BTREE,
   UNIQUE INDEX `uk_stock_out_no` (`stock_out_no` ASC) USING BTREE,
+  UNIQUE INDEX `uk_stock_out_request_id` (`request_id` ASC) USING BTREE,
   INDEX `idx_stock_out_warehouse` (`warehouse_id` ASC) USING BTREE,
   INDEX `idx_stock_out_status` (`status` ASC) USING BTREE
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_bin COMMENT = '出库单' ROW_FORMAT = DYNAMIC;
@@ -649,3 +656,114 @@ CREATE TABLE `sys_user` (
 INSERT INTO `sys_user` (`user_id`, `username`, `password_hash`, `role`, `status`) VALUES
 (1, 'admin', '$2b$12$.k34Kqs9nsuILLm.8QgceO/g1DkJU8eNeRB/G5MLKlx26elKNUpFK', 'admin', 1),
 (2, 'user',  '$2b$12$ivSMfMF5Jqe.MSBi.2QYQO7hUy7MKunwaVfQOnvrSjDL5AN/XB3uW', 'user', 1);
+
+-- ============================================================
+-- 幂等、乐观锁审计、仓库级库存、AI 权限与识单确认
+-- ============================================================
+DROP TABLE IF EXISTS `idempotency_record`;
+CREATE TABLE `idempotency_record` (
+  `idem_id` bigint NOT NULL AUTO_INCREMENT COMMENT '幂等记录ID',
+  `request_id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT '客户端请求ID(全局唯一)',
+  `scope` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT '操作域(stock_in.insert等)',
+  `actor_id` bigint NOT NULL COMMENT '发起用户ID(按用户隔离)',
+  `request_hash` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT '规范化请求体SHA256',
+  `status` tinyint NOT NULL DEFAULT 0 COMMENT '0处理中 1成功 2业务失败',
+  `response_json` text CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL COMMENT '首次结果JSON(成功或业务失败)',
+  `resource_type` varchar(32) NULL DEFAULT NULL COMMENT '资源类型',
+  `resource_id` bigint NULL DEFAULT NULL COMMENT '资源ID',
+  `version` int NOT NULL DEFAULT 0 COMMENT '幂等记录版本',
+  `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`idem_id`) USING BTREE,
+  UNIQUE KEY `uk_idempotency_request_id` (`request_id`) USING BTREE,
+  KEY `idx_idem_actor_scope` (`actor_id`, `scope`) USING BTREE
+) ENGINE=InnoDB CHARACTER SET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='请求幂等记录' ROW_FORMAT=DYNAMIC;
+
+DROP TABLE IF EXISTS `document_operation_log`;
+CREATE TABLE `document_operation_log` (
+  `operation_id` bigint NOT NULL AUTO_INCREMENT COMMENT '操作记录ID',
+  `document_type` varchar(32) NOT NULL COMMENT '单据类型(stock_in/stock_out)',
+  `document_id` bigint NOT NULL COMMENT '单据ID',
+  `document_no` varchar(50) NOT NULL COMMENT '单据编号',
+  `action` varchar(32) NOT NULL COMMENT '动作(insert/update/submit/audit/reject/cancel/execute)',
+  `from_status` tinyint NULL DEFAULT NULL COMMENT '变更前状态',
+  `to_status` tinyint NULL DEFAULT NULL COMMENT '变更后状态',
+  `version_before` int NOT NULL DEFAULT 0 COMMENT '变更前版本',
+  `version_after` int NOT NULL DEFAULT 0 COMMENT '变更后版本',
+  `actor_id` bigint NULL DEFAULT NULL COMMENT '操作人ID',
+  `actor_name` varchar(64) NULL DEFAULT NULL COMMENT '操作人名称',
+  `request_id` varchar(64) NULL DEFAULT NULL COMMENT '关联幂等请求ID',
+  `detail` varchar(500) NULL DEFAULT NULL COMMENT '补充说明',
+  `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '操作时间',
+  PRIMARY KEY (`operation_id`) USING BTREE,
+  KEY `idx_doc_op_doc` (`document_type`, `document_id`) USING BTREE,
+  KEY `idx_doc_op_request` (`request_id`) USING BTREE
+) ENGINE=InnoDB CHARACTER SET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='单据操作记录(append-only)' ROW_FORMAT=DYNAMIC;
+
+DROP TABLE IF EXISTS `warehouse_inventory`;
+CREATE TABLE `warehouse_inventory` (
+  `warehouse_inventory_id` bigint NOT NULL AUTO_INCREMENT COMMENT '仓库级库存ID',
+  `warehouse_id` bigint NOT NULL COMMENT '仓库ID',
+  `goods_id` bigint NOT NULL COMMENT '物料ID',
+  `qty` int NOT NULL DEFAULT 0 COMMENT '仓库级在库量(库位/批次汇总)',
+  `frozen_qty` int NOT NULL DEFAULT 0 COMMENT '仓库级冻结量',
+  `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`warehouse_inventory_id`) USING BTREE,
+  UNIQUE KEY `uk_wh_goods` (`warehouse_id`, `goods_id`) USING BTREE,
+  CONSTRAINT `chk_wh_inv_qty_nonneg` CHECK (`qty` >= 0),
+  CONSTRAINT `chk_wh_inv_frozen_nonneg` CHECK (`frozen_qty` >= 0),
+  CONSTRAINT `chk_wh_inv_frozen_le_qty` CHECK (`frozen_qty` <= `qty`)
+) ENGINE=InnoDB CHARACTER SET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='仓库级库存真相(仓库+物料唯一)' ROW_FORMAT=DYNAMIC;
+
+DROP TABLE IF EXISTS `material_alias`;
+CREATE TABLE `material_alias` (
+  `alias_id` bigint NOT NULL AUTO_INCREMENT COMMENT '别名ID',
+  `goods_id` bigint NOT NULL COMMENT '物料ID',
+  `alias_name` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT '原始别名',
+  `normalized_name` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT '归一化别名',
+  `source` varchar(32) NOT NULL DEFAULT 'manual' COMMENT '来源(manual/ocr/history)',
+  `create_by` varchar(64) NULL DEFAULT NULL COMMENT '维护人',
+  `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  PRIMARY KEY (`alias_id`) USING BTREE,
+  UNIQUE KEY `uk_material_alias_norm` (`goods_id`, `normalized_name`) USING BTREE,
+  KEY `idx_alias_norm` (`normalized_name`) USING BTREE
+) ENGINE=InnoDB CHARACTER SET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='物料别名与规格归一' ROW_FORMAT=DYNAMIC;
+
+INSERT INTO `material_alias` (`goods_id`, `alias_name`, `normalized_name`, `source`, `create_by`) VALUES
+(1, 'PD快充头', 'pd快充头', 'manual', 'admin'),
+(2, 'Type-C数据线', 'typec数据线', 'manual', 'admin'),
+(4, '0603电容', '0603电容', 'manual', 'admin');
+
+DROP TABLE IF EXISTS `ai_tool_audit`;
+CREATE TABLE `ai_tool_audit` (
+  `audit_id` bigint NOT NULL AUTO_INCREMENT COMMENT 'AI工具审计ID',
+  `user_id` bigint NULL DEFAULT NULL COMMENT '实际调用用户ID',
+  `username` varchar(64) NULL DEFAULT NULL COMMENT '实际调用用户名',
+  `session_id` varchar(64) NULL DEFAULT NULL COMMENT 'Agent会话ID',
+  `tool_name` varchar(64) NOT NULL COMMENT '工具名',
+  `capability` varchar(64) NOT NULL COMMENT '能力键',
+  `risk_level` varchar(16) NOT NULL COMMENT '风险级别(read/draft/high)',
+  `allowed` tinyint NOT NULL COMMENT '是否放行(0拒绝 1放行)',
+  `reason` varchar(255) NULL DEFAULT NULL COMMENT '判定原因',
+  `request_id` varchar(64) NULL DEFAULT NULL COMMENT '关联幂等请求ID',
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '调用时间',
+  PRIMARY KEY (`audit_id`) USING BTREE,
+  KEY `idx_ai_audit_user_time` (`user_id`, `created_at`) USING BTREE
+) ENGINE=InnoDB CHARACTER SET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='AI工具调用审计' ROW_FORMAT=DYNAMIC;
+
+DROP TABLE IF EXISTS `ai_confirmation`;
+CREATE TABLE `ai_confirmation` (
+  `confirm_id` bigint NOT NULL AUTO_INCREMENT COMMENT '确认记录ID',
+  `confirm_token` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT '确认令牌',
+  `user_id` bigint NOT NULL COMMENT '令牌所属用户ID(身份隔离)',
+  `session_id` varchar(64) NULL DEFAULT NULL COMMENT 'Agent会话ID',
+  `capability` varchar(64) NOT NULL COMMENT '能力键',
+  `payload_hash` varchar(64) NOT NULL COMMENT '待确认载荷哈希',
+  `confidence` decimal(5,4) NOT NULL DEFAULT 0 COMMENT '识别置信度',
+  `status` tinyint NOT NULL DEFAULT 0 COMMENT '0待确认 1已使用 2已作废',
+  `expires_at` datetime NOT NULL COMMENT '过期时间',
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  PRIMARY KEY (`confirm_id`) USING BTREE,
+  UNIQUE KEY `uk_ai_confirm_token` (`confirm_token`) USING BTREE
+) ENGINE=InnoDB CHARACTER SET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='AI低置信度人工确认令牌' ROW_FORMAT=DYNAMIC;
+

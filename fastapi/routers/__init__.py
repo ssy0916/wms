@@ -14,6 +14,7 @@ from .inventory import router as inventory_router
 from .stats import router as stats_router
 from .menu import router as menu_router
 from .stock_freeze import router as stock_freeze_router
+from .document import router as document_router
 
 ALL_ROUTERS = [
     index.router,
@@ -32,4 +33,5 @@ ALL_ROUTERS = [
     menu_router,
     stock_freeze_router,
     agent.router,
+    document_router,
 ]

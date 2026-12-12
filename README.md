@@ -92,6 +92,7 @@ cp .env.example .env   # 然后编辑 .env 填入实际值
 
 ```bash
 mysql -u root -p wms < fastapi/migrations/001_auth_and_constraints.sql
+mysql -u root -p wms < fastapi/migrations/002_idempotency_version_inventory_ai.sql
 ```
 
 > 迁移脚本沿用 `fast.sql` 中已生成的 bcrypt 哈希，不会重置用户密码。
@@ -161,7 +162,11 @@ main_agent（调度主管，每轮请求动态构建）
 
 ## 可靠性设计
 
-- 入库/出库/调整/移库/盘点统一走 `core/stock.py::change_inventory`：
+- **request_id 幂等**：写接口支持 `X-Request-ID` / body `requestId`，数据库唯一约束 + 事务保证重试不重复建单，已处理请求返回首次结果；`version` 乐观锁冲突返回 409 且不覆盖。
+- **仓库级库存真相**：`warehouse_inventory(warehouse_id, goods_id)` 唯一；入/出/移/调整/盘点统一走 `core/stock_service.py`；台账支持期初 + 入库 - 出库 + 其他变动 = 期末。
+- **AI 权限矩阵**：Agent 仅低风险查询与 `status=0` 草稿；草稿工具需人工确认令牌；调用按真实用户身份审计，高风险动作不注册为工具。
+- **识单入口**：`/agent/document/recognize` 只返回物料候选与置信度，`/agent/document/confirm` 人工确认后幂等生成草稿。
+- 入库/出库/调整/移库/盘点底层统一走 `core/stock.py::change_inventory`：
   - 扣减用 `UPDATE ... WHERE qty - frozen_qty + delta >= 0` 条件更新 + `rowcount` 校验，冻结库存不可出库，并发下不会超卖；
   - 增加用 `INSERT ... ON DUPLICATE KEY UPDATE` 原子累加，避免并发首次入库唯一键冲突；
   - 单据执行用 `SELECT ... FOR UPDATE` 锁单 + `UPDATE ... WHERE status=2` 条件流转校验行数，重复提交只生效一次；
@@ -175,9 +180,14 @@ main_agent（调度主管，每轮请求动态构建）
 
 ```bash
 cd fastapi
-.venv/Scripts/python.exe -m pip install bcrypt pytest
-.venv/Scripts/python.exe -m pytest           # 11 个用例：登录/401/403/正常出入库/库存不足/冻结/重复提交/并发出库/异常回滚
+.venv/Scripts/python.exe -m pip install -r requirements-dev.txt
+PYTHONPATH=. .venv/Scripts/python.exe -m pytest tests -q   # 23 个用例
+PYTHONPATH=. .venv/Scripts/python.exe -m pytest tests -q --cov=. --cov-report=term-missing --cov-fail-under=35
+ruff check fastapi
 ```
+
+启用本地 hooks：`bash .githooks/install-hooks.sh`。固定 SHA 验收：`python scripts/check_ci_green.py --target-sha <完整40位SHA> --json`。
+详细差距分析、接口变更与验收标准见 `docs/WMS_ENHANCEMENT_REPORT.md`。
 
 ## 安全说明
 

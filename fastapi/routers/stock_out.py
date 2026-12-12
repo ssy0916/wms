@@ -1,15 +1,22 @@
-"""出库单接口：条件筛选、明细管理、状态流转与出库扣减库存。"""
+"""出库单接口：筛选、明细、状态流转与出库扣减。
 
-from fastapi import APIRouter, Body
+增强：request_id 幂等（数据库唯一约束 + 事务）、version 乐观锁、
+状态机约束与 append-only 操作记录。
+"""
+
+from fastapi import APIRouter, Body, Request
 from sqlalchemy import bindparam, text
 
+from core.audit import log_document_operation
 from core.database import engine
+from core.deps import LoginUserDep
 from core.exceptions import ApiError
+from core.idempotency import pick_request_id, pick_version, run_idempotent
 from core.response import fail, ok, table
 from core.stock import (
-    change_inventory, clean_text, exists, next_no, page_params,
-    parse_ids, parse_int, row_dict,
+    clean_text, exists, next_no, page_params, parse_ids, parse_int, row_dict,
 )
+from core.stock_service import issue_stock
 
 router = APIRouter(prefix="/wms/stockOut", tags=["出库单"])
 
@@ -24,6 +31,8 @@ SELECT_COLUMNS = """
     so.warehouse_id AS warehouseId,
     so.total_qty AS totalQty,
     so.status AS status,
+    so.version AS version,
+    so.request_id AS requestId,
     so.create_by AS createBy,
     DATE_FORMAT(so.create_time, '%Y-%m-%d %H:%i:%s') AS createTime,
     so.remark AS remark,
@@ -52,9 +61,16 @@ ITEM_COLUMNS = """
 """
 
 
+def _actor_name(login_user) -> str:
+    return (
+        (getattr(login_user, "user", None) and getattr(login_user.user, "userName", None))
+        or getattr(login_user, "userName", None)
+        or "admin"
+    )
+
+
 def _build_where(stock_out_no, out_type, status, warehouse_id, begin_time, end_time, customer_name):
-    clauses = ["1 = 1"]
-    params = {}
+    clauses, params = ["1 = 1"], {}
     if stock_out_no and str(stock_out_no).strip():
         clauses.append("so.stock_out_no LIKE :stockOutNo")
         params["stockOutNo"] = f"%{str(stock_out_no).strip()}%"
@@ -108,6 +124,8 @@ def _validate_items(raw_items):
         return None, "请至少填写一条出库明细"
     items = []
     for index, raw in enumerate(raw_items, start=1):
+        if not isinstance(raw, dict):
+            return None, f"第{index}行：明细格式不正确"
         valid, goods_id = parse_int(raw.get("goodsId"), "商品")
         if not valid:
             return None, f"第{index}行：请选择商品"
@@ -130,11 +148,7 @@ def _check_items(conn, items, warehouse_id):
         if not exists(conn, "goods", "goods_id", item["goodsId"]):
             return f"商品ID {item['goodsId']} 不存在"
         location = conn.execute(
-            text("""
-                SELECT a.warehouse_id FROM location l
-                JOIN area a ON l.area_id = a.area_id
-                WHERE l.location_id = :id
-            """),
+            text("SELECT a.warehouse_id FROM location l JOIN area a ON l.area_id = a.area_id WHERE l.location_id = :id"),
             {"id": item["locationId"]},
         ).fetchone()
         if not location or location[0] != warehouse_id:
@@ -143,10 +157,7 @@ def _check_items(conn, items, warehouse_id):
 
 
 def _save_items(conn, stock_out_id, items):
-    conn.execute(
-        text("DELETE FROM stock_out_item WHERE stock_out_id = :id"),
-        {"id": stock_out_id},
-    )
+    conn.execute(text("DELETE FROM stock_out_item WHERE stock_out_id = :id"), {"id": stock_out_id})
     for item in items:
         conn.execute(
             text("""
@@ -165,22 +176,15 @@ def select_stock_out_list(
     warehouseId: str = "", beginTime: str = "", endTime: str = "",
     customerName: str = "",
 ):
-    where, params = _build_where(
-        stockOutNo, outType, status, warehouseId, beginTime, endTime, customerName
-    )
+    where, params = _build_where(stockOutNo, outType, status, warehouseId, beginTime, endTime, customerName)
     offset, limit = page_params(pageNum, pageSize)
     params.update({"offset": offset, "limit": limit})
     with engine.connect() as conn:
-        total = conn.execute(
-            text(f"SELECT COUNT(*) {FROM_SQL} WHERE {where}"), params
-        ).scalar()
+        total = conn.execute(text(f"SELECT COUNT(*) {FROM_SQL} WHERE {where}"), params).scalar()
         rows = conn.execute(
-            text(f"""
-                SELECT {SELECT_COLUMNS} {FROM_SQL}
-                WHERE {where}
-                ORDER BY so.create_time DESC, so.stock_out_id DESC
-                LIMIT :offset, :limit
-            """),
+            text(f"""SELECT {SELECT_COLUMNS} {FROM_SQL} WHERE {where}
+                     ORDER BY so.create_time DESC, so.stock_out_id DESC
+                     LIMIT :offset, :limit"""),
             params,
         ).fetchall()
     data = [row_dict(row) for row in rows]
@@ -200,14 +204,10 @@ def select_stock_out_by_id(stock_out_id: int):
         if not master:
             return ok(None, "未找到该出库单")
         items = conn.execute(
-            text(f"""
-                SELECT {ITEM_COLUMNS}
-                FROM stock_out_item i
-                JOIN goods g ON i.goods_id = g.goods_id
-                LEFT JOIN location l ON i.location_id = l.location_id
-                WHERE i.stock_out_id = :id
-                ORDER BY i.item_id ASC
-            """),
+            text(f"""SELECT {ITEM_COLUMNS} FROM stock_out_item i
+                     JOIN goods g ON i.goods_id = g.goods_id
+                     LEFT JOIN location l ON i.location_id = l.location_id
+                     WHERE i.stock_out_id = :id ORDER BY i.item_id ASC"""),
             {"id": stock_out_id},
         ).fetchall()
     data = row_dict(master)
@@ -216,14 +216,16 @@ def select_stock_out_by_id(stock_out_id: int):
 
 
 @router.post("/insertStockOut")
-def insert_stock_out(data: dict = Body(...)):
-    master, error = _validate_master(data)
-    if error:
-        return fail(400, error)
-    items, error = _validate_items(data.get("itemList"))
-    if error:
-        return fail(400, error)
-    with engine.begin() as conn:
+def insert_stock_out(request: Request, login_user: LoginUserDep, data: dict = Body(...)):
+    request_id = pick_request_id(request, data)
+
+    def _insert(conn):
+        master, error = _validate_master(data)
+        if error:
+            return fail(400, error)
+        items, error = _validate_items(data.get("itemList"))
+        if error:
+            return fail(400, error)
         error = _check_items(conn, items, master["warehouseId"])
         if error:
             return fail(400, error)
@@ -231,128 +233,190 @@ def insert_stock_out(data: dict = Body(...)):
         result = conn.execute(
             text("""
                 INSERT INTO stock_out
-                    (stock_out_no, out_type, customer_id, warehouse_id,
-                     total_qty, status, create_by, remark)
-                VALUES (:no, :outType, :customerId, :warehouseId,
-                        :totalQty, 0, :createBy, :remark)
+                    (stock_out_no, out_type, customer_id, warehouse_id, total_qty,
+                     status, create_by, remark, request_id, version)
+                VALUES (:no, :outType, :customerId, :warehouseId, :totalQty,
+                        0, :createBy, :remark, :requestId, 0)
             """),
-            {**master, "no": no, "totalQty": sum(i["qty"] for i in items),
-             "createBy": str(data.get("createBy") or "admin")},
+            {
+                **master, "no": no, "totalQty": sum(i["qty"] for i in items),
+                "createBy": str(data.get("createBy") or _actor_name(login_user)),
+                "requestId": request_id,
+            },
         )
-        _save_items(conn, result.lastrowid, items)
-    return ok(msg="新增成功")
+        doc_id = int(result.lastrowid)
+        _save_items(conn, doc_id, items)
+        log_document_operation(
+            conn, document_type="stock_out", document_id=doc_id, document_no=no,
+            action="insert", from_status=None, to_status=0,
+            version_before=0, version_after=0,
+            actor_id=login_user.userId, actor_name=_actor_name(login_user),
+            request_id=request_id, detail=f"创建草稿，共{len(items)}条明细",
+        )
+        return ok({
+            "documentType": "stock_out", "documentId": doc_id,
+            "stockOutId": doc_id, "stockOutNo": no, "version": 0,
+        }, "新增成功")
+
+    return run_idempotent("stock_out.insert", request_id, login_user.userId, data, _insert)
 
 
 @router.put("/updateStockOut")
-def update_stock_out(data: dict = Body(...)):
-    valid, stock_out_id = parse_int(data.get("stockOutId"), "出库单ID")
-    if not valid:
-        return fail(400, "出库单ID不能为空")
-    master, error = _validate_master(data)
-    if error:
-        return fail(400, error)
-    items, error = _validate_items(data.get("itemList"))
-    if error:
-        return fail(400, error)
-    with engine.begin() as conn:
+def update_stock_out(request: Request, login_user: LoginUserDep, data: dict = Body(...)):
+    request_id = pick_request_id(request, data)
+    expected_version = pick_version(request, data)
+
+    def _update(conn):
+        valid, stock_out_id = parse_int(data.get("stockOutId"), "出库单ID")
+        if not valid:
+            return fail(400, "出库单ID不能为空")
+        master, error = _validate_master(data)
+        if error:
+            return fail(400, error)
+        items, error = _validate_items(data.get("itemList"))
+        if error:
+            return fail(400, error)
         row = conn.execute(
-            text("SELECT status FROM stock_out WHERE stock_out_id = :id"),
+            text("SELECT stock_out_no, status, version FROM stock_out WHERE stock_out_id = :id FOR UPDATE"),
             {"id": stock_out_id},
         ).fetchone()
         if not row:
             return fail(400, "出库单不存在")
-        if row[0] != 0:
+        if row[1] != 0:
             return fail(400, "只有草稿状态的出库单可以修改")
+        if expected_version is not None and expected_version != row[2]:
+            return fail(409, f"单据已被其他操作更新（当前版本{row[2]}，提交版本{expected_version}），请刷新后重试，未覆盖现有内容")
         error = _check_items(conn, items, master["warehouseId"])
         if error:
             return fail(400, error)
-        conn.execute(
+        result = conn.execute(
             text("""
                 UPDATE stock_out
                 SET out_type = :outType, customer_id = :customerId, warehouse_id = :warehouseId,
-                    total_qty = :totalQty, remark = :remark
-                WHERE stock_out_id = :stockOutId
+                    total_qty = :totalQty, remark = :remark, version = version + 1
+                WHERE stock_out_id = :stockOutId AND version = :version
             """),
-            {**master, "stockOutId": stock_out_id,
-             "totalQty": sum(i["qty"] for i in items)},
+            {
+                **master, "stockOutId": stock_out_id, "version": row[2],
+                "totalQty": sum(i["qty"] for i in items),
+            },
         )
+        if result.rowcount != 1:
+            return fail(409, "单据已被其他操作更新，请刷新后重试，未覆盖现有内容")
         _save_items(conn, stock_out_id, items)
-    return ok(msg="修改成功")
+        log_document_operation(
+            conn, document_type="stock_out", document_id=stock_out_id, document_no=row[0],
+            action="update", from_status=0, to_status=0,
+            version_before=row[2], version_after=row[2] + 1,
+            actor_id=login_user.userId, actor_name=_actor_name(login_user),
+            request_id=request_id, detail=f"更新草稿，共{len(items)}条明细",
+        )
+        return ok({"documentType": "stock_out", "documentId": stock_out_id, "version": row[2] + 1}, "修改成功")
+
+    return run_idempotent("stock_out.update", request_id, login_user.userId, data, _update)
 
 
 @router.delete("/deleteStockOutByStockOutIds/{stock_out_ids}")
-def delete_stock_out(stock_out_ids: str):
+def delete_stock_out(stock_out_ids: str, login_user: LoginUserDep):
     ids = parse_ids(stock_out_ids)
     if not ids:
         return fail(400, "请选择要删除的出库单")
     with engine.begin() as conn:
         rows = conn.execute(
-            text("SELECT stock_out_id, status FROM stock_out WHERE stock_out_id IN :ids").bindparams(
+            text("SELECT stock_out_id, stock_out_no, status, version FROM stock_out WHERE stock_out_id IN :ids").bindparams(
                 bindparam("ids", expanding=True)
             ),
             {"ids": ids},
         ).fetchall()
         if len(rows) != len(ids):
             return fail(400, "部分出库单不存在")
-        if any(row[1] != 0 for row in rows):
+        if any(row[2] != 0 for row in rows):
             return fail(400, "只有草稿状态的出库单可以删除")
-        for table_name, column in (("stock_out_item", "stock_out_id"), ("stock_out", "stock_out_id")):
+        for row in rows:
+            log_document_operation(
+                conn, document_type="stock_out", document_id=row[0], document_no=row[1],
+                action="delete", from_status=0, to_status=None,
+                version_before=row[3], version_after=row[3],
+                actor_id=login_user.userId, actor_name=_actor_name(login_user),
+                detail="删除草稿",
+            )
+        for table_name in ("stock_out_item", "stock_out"):
             conn.execute(
-                text(f"DELETE FROM {table_name} WHERE {column} IN :ids").bindparams(
-                    bindparam("ids", expanding=True)
-                ),
+                text(f"DELETE FROM {table_name} WHERE stock_out_id IN :ids").bindparams(bindparam("ids", expanding=True)),
                 {"ids": ids},
             )
     return ok(msg="删除成功")
 
 
-def _change_status(stock_out_id, target, allowed, action):
-    """状态流转使用条件更新 + rowcount 校验，并发重复提交只会成功一次。"""
-    with engine.begin() as conn:
+def _change_status(stock_out_id, target, allowed, action, request, login_user, data=None):
+    request_id = pick_request_id(request, data)
+    expected_version = pick_version(request, data)
+
+    def _apply(conn):
+        row = conn.execute(
+            text("SELECT stock_out_no, status, version FROM stock_out WHERE stock_out_id = :id FOR UPDATE"),
+            {"id": stock_out_id},
+        ).fetchone()
+        if not row:
+            return fail(400, "出库单不存在")
+        if expected_version is not None and expected_version != row[2]:
+            return fail(409, f"单据已被其他操作更新（当前版本{row[2]}，提交版本{expected_version}），请刷新后重试，未覆盖现有内容")
+        if row[1] not in allowed:
+            return fail(400, f"出库单不存在或当前状态不允许{action}")
         result = conn.execute(
             text("""
-                UPDATE stock_out SET status = :status
-                WHERE stock_out_id = :id AND status IN :allowed
-            """).bindparams(bindparam("allowed", expanding=True)),
-            {"status": target, "id": stock_out_id, "allowed": list(allowed)},
+                UPDATE stock_out SET status = :status, version = version + 1
+                WHERE stock_out_id = :id AND version = :version
+            """),
+            {"status": target, "id": stock_out_id, "version": row[2]},
         )
         if result.rowcount != 1:
-            return fail(400, f"出库单不存在或当前状态不允许{action}")
-    return ok(msg=f"{action}成功")
+            return fail(409, "单据已被其他操作更新，请刷新后重试，未覆盖现有内容")
+        log_document_operation(
+            conn, document_type="stock_out", document_id=stock_out_id, document_no=row[0],
+            action=action, from_status=row[1], to_status=target,
+            version_before=row[2], version_after=row[2] + 1,
+            actor_id=login_user.userId, actor_name=_actor_name(login_user),
+            request_id=request_id,
+        )
+        return ok({"documentType": "stock_out", "documentId": stock_out_id, "version": row[2] + 1}, f"{action}成功")
+
+    return run_idempotent(f"stock_out.{action}", request_id, login_user.userId, data or {}, _apply)
 
 
 @router.put("/submitStockOut/{stock_out_id}")
-def submit_stock_out(stock_out_id: int):
-    return _change_status(stock_out_id, 1, (0,), "提交")
+def submit_stock_out(stock_out_id: int, request: Request, login_user: LoginUserDep, data: dict | None = Body(default=None)):
+    return _change_status(stock_out_id, 1, (0,), "submit", request, login_user, data)
 
 
 @router.put("/auditStockOut/{stock_out_id}")
-def audit_stock_out(stock_out_id: int):
-    return _change_status(stock_out_id, 2, (1,), "审核")
+def audit_stock_out(stock_out_id: int, request: Request, login_user: LoginUserDep, data: dict | None = Body(default=None)):
+    return _change_status(stock_out_id, 2, (1,), "audit", request, login_user, data)
 
 
 @router.put("/cancelStockOut/{stock_out_id}")
-def cancel_stock_out(stock_out_id: int):
-    return _change_status(stock_out_id, 4, (0, 1, 2), "取消")
+def cancel_stock_out(stock_out_id: int, request: Request, login_user: LoginUserDep, data: dict | None = Body(default=None)):
+    return _change_status(stock_out_id, 4, (0, 1, 2), "cancel", request, login_user, data)
 
 
 @router.put("/executeStockOut/{stock_out_id}")
-def execute_stock_out(stock_out_id: int):
-    """
-    执行出库：FOR UPDATE 锁住单据行保证同一单不会并发执行；
-    库存扣减使用原子条件更新，任一条失败抛 ApiError 触发整体回滚；
-    状态更新带 status=2 条件并校验影响行数，保证幂等。
-    """
-    with engine.begin() as conn:
+def execute_stock_out(stock_out_id: int, request: Request, login_user: LoginUserDep, data: dict | None = Body(default=None)):
+    """执行出库：行锁 + 原子扣减 + 条件状态更新 + 乐观锁 + 操作记录。"""
+    request_id = pick_request_id(request, data)
+    expected_version = pick_version(request, data)
+
+    def _execute(conn):
         master = conn.execute(
             text("""
-                SELECT stock_out_no, warehouse_id, status
+                SELECT stock_out_no, warehouse_id, status, version
                 FROM stock_out WHERE stock_out_id = :id FOR UPDATE
             """),
             {"id": stock_out_id},
         ).fetchone()
         if not master:
             return fail(400, "出库单不存在")
+        if expected_version is not None and expected_version != master[3]:
+            return fail(409, f"单据已被其他操作更新（当前版本{master[3]}，提交版本{expected_version}），请刷新后重试，未覆盖现有内容")
         if master[2] != 2:
             return fail(400, "只有已审核的出库单可以执行出库")
         items = conn.execute(
@@ -362,20 +426,31 @@ def execute_stock_out(stock_out_id: int):
         if not items:
             return fail(400, "出库单没有明细")
         for item in items:
-            success, message = change_inventory(
+            success, message = issue_stock(
                 conn, master[1], item[3], item[0], item[2],
-                -int(item[1]), 2, master[0],
+                int(item[1]), master[0],
             )
             if not success:
-                # 抛异常而非 return fail()，否则 with engine.begin() 会提交已扣减的明细
                 raise ApiError(f"出库失败：{message}", 400)
         result = conn.execute(
             text("""
-                UPDATE stock_out SET status = 3
-                WHERE stock_out_id = :id AND status = 2
+                UPDATE stock_out SET status = 3, version = version + 1
+                WHERE stock_out_id = :id AND status = 2 AND version = :version
             """),
-            {"id": stock_out_id},
+            {"id": stock_out_id, "version": master[3]},
         )
         if result.rowcount != 1:
             raise ApiError("单据状态已变更，请勿重复提交", 400)
-    return ok(msg="出库成功")
+        log_document_operation(
+            conn, document_type="stock_out", document_id=stock_out_id, document_no=master[0],
+            action="execute", from_status=2, to_status=3,
+            version_before=master[3], version_after=master[3] + 1,
+            actor_id=login_user.userId, actor_name=_actor_name(login_user),
+            request_id=request_id, detail="库存已扣减，流水已落账",
+        )
+        return ok({
+            "documentType": "stock_out", "documentId": stock_out_id,
+            "version": master[3] + 1,
+        }, "出库成功")
+
+    return run_idempotent("stock_out.execute", request_id, login_user.userId, data or {}, _execute)

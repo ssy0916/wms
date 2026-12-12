@@ -1,3 +1,5 @@
-# 测试依赖（在 requirements.txt 基础上安装）
+# 测试与静态检查依赖（CI 与本地同源）
 -r requirements.txt
 pytest==9.2.0
+pytest-cov==7.0.0
+ruff==0.14.5

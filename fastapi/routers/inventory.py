@@ -1,19 +1,21 @@
 """库存接口：查询、流水、预警、调整、移库、盘点。"""
 
-from fastapi import APIRouter, Body
+from fastapi import APIRouter, Body, Response
 from sqlalchemy import bindparam, text
 
 from core.database import engine
 from core.exceptions import ApiError
 from core.response import fail, ok, table
 from core.stock import (
-    change_inventory, clean_text, current_qty, exists, next_no,
+    clean_text, current_qty, exists, next_no,
     page_params, parse_int, parse_signed_int, row_dict, write_log,
 )
+from core.stock_service import adjust_stock as adjust_stock_delta
+from core.stock_service import check_stock_delta, transfer_stock as transfer_stock_service
 
 router = APIRouter(prefix="/wms/inventory", tags=["库存管理"])
 
-BIZ_TYPE_NAMES = {1: "入库", 2: "出库", 3: "调整", 4: "移库", 5: "盘点"}
+BIZ_TYPE_NAMES = {1: "入库", 2: "出库", 3: "调整", 4: "移库", 5: "盘点", 6: "期初"}
 SCOPE_NAMES = {1: "全仓", 2: "按库区", 3: "按商品分类", 4: "按指定商品"}
 CHECK_STATUS_NAMES = {0: "待盘点", 1: "盘点中", 2: "待审核", 3: "已完成", 4: "已取消"}
 
@@ -358,9 +360,9 @@ def adjust_stock(data: dict = Body(...)):
             return fail(400, "库位不属于所选仓库")
         before = current_qty(conn, warehouse_id, location_id, goods_id, batch_no)
         no = next_no(conn, "stock_adjust", "adjust_no", "TZ")
-        success, message = change_inventory(
+        success, message = adjust_stock_delta(
             conn, warehouse_id, location_id, goods_id, batch_no, change_qty,
-            3, no, str(data.get("createBy") or "admin"),
+            no, str(data.get("createBy") or "admin"),
         )
         if not success:
             return fail(400, message)
@@ -412,18 +414,12 @@ def transfer_stock(data: dict = Body(...)):
         if current_qty(conn, warehouse_id, from_location, goods_id, batch_no) < qty:
             return fail(400, "源库位库存不足")
         no = next_no(conn, "stock_move", "move_no", "YK")
-        success, message = change_inventory(
-            conn, warehouse_id, from_location, goods_id, batch_no, -qty,
-            4, no, str(data.get("createBy") or "admin"),
+        success, message = transfer_stock_service(
+            conn, warehouse_id, goods_id, batch_no, from_location, to_location,
+            qty, no, str(data.get("createBy") or "admin"),
         )
         if not success:
-            return fail(400, message)
-        success, message = change_inventory(
-            conn, warehouse_id, to_location, goods_id, batch_no, qty,
-            4, no, str(data.get("createBy") or "admin"),
-        )
-        if not success:
-            # 源库位已扣减，必须抛异常让整体回滚（return fail 会被 engine.begin() 提交）
+            # 源库位可能已扣减，必须抛异常让整体回滚（return fail 会被 engine.begin() 提交）
             raise ApiError(f"移库失败：{message}", 400)
         conn.execute(
             text("""
@@ -637,9 +633,9 @@ def submit_stock_check(data: dict = Body(...)):
             actual = actual_map[int(item_id)]
             diff = actual - int(book_qty)
             if diff:
-                success, message = change_inventory(
+                success, message = check_stock_delta(
                     conn, master[2], location_id, goods_id, batch_no, diff,
-                    5, master[1], operator,
+                    master[1], operator,
                 )
                 if not success:
                     # 前面明细可能已调整，抛异常触发整体回滚
@@ -680,9 +676,9 @@ def check_stock(data: dict = Body(...)):
         diff_qty = actual_qty - book_qty
         no = next_no(conn, "stock_check", "check_no", "PD")
         if diff_qty:
-            success, message = change_inventory(
+            success, message = check_stock_delta(
                 conn, warehouse_id, location_id, goods_id, batch_no, diff_qty,
-                5, no, str(data.get("createBy") or "admin"),
+                no, str(data.get("createBy") or "admin"),
             )
             if not success:
                 return fail(400, message)
@@ -855,3 +851,97 @@ def select_check_list(
         item["scopeName"] = SCOPE_NAMES.get(item["scope"], "-")
         item["statusName"] = CHECK_STATUS_NAMES.get(item["status"], "-")
     return table(data, total)
+
+
+# ==================== 仓库级库存真相与流水台账 ====================
+
+def _ledger_rows(warehouse_id, goods_id, begin_time, end_time):
+    """期初 + 入库 - 出库 + 其他变动 = 期末，按仓库+物料+时间区间追溯。"""
+    begin = f"{begin_time} 00:00:00" if begin_time else "1970-01-01 00:00:00"
+    end = f"{end_time} 23:59:59" if end_time else "9999-12-31 23:59:59"
+    where = "log.warehouse_id = :warehouseId"
+    params = {"warehouseId": warehouse_id, "begin": begin, "end": end}
+    if goods_id:
+        where += " AND log.goods_id = :goodsId"
+        params["goodsId"] = goods_id
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(f"""
+                SELECT log.goods_id AS goodsId, g.goods_code AS goodsCode, g.goods_name AS goodsName,
+                       SUM(CASE WHEN log.create_time < :begin THEN log.change_qty ELSE 0 END) AS openingQty,
+                       SUM(CASE WHEN log.create_time BETWEEN :begin AND :end AND log.biz_type = 1
+                                THEN log.change_qty ELSE 0 END) AS inQty,
+                       SUM(CASE WHEN log.create_time BETWEEN :begin AND :end AND log.biz_type = 2
+                                THEN -log.change_qty ELSE 0 END) AS outQty,
+                       SUM(CASE WHEN log.create_time BETWEEN :begin AND :end AND log.biz_type IN (3,4,5,6)
+                                THEN log.change_qty ELSE 0 END) AS otherQty
+                FROM inventory_log log
+                JOIN goods g ON log.goods_id = g.goods_id
+                WHERE {where}
+                GROUP BY log.goods_id, g.goods_code, g.goods_name
+                ORDER BY g.goods_code ASC
+            """),
+            params,
+        ).fetchall()
+    data = []
+    for row in rows:
+        item = row_dict(row)
+        item["closingQty"] = (
+            int(item["openingQty"]) + int(item["inQty"])
+            - int(item["outQty"]) + int(item["otherQty"])
+        )
+        data.append(item)
+    return data
+
+
+@router.get("/selectWarehouseInventoryList")
+def select_warehouse_inventory_list(warehouseId: int, keyword: str = ""):
+    """仓库级库存真相：按 warehouse_id + goods_id 唯一口径查询。"""
+    clauses = ["wi.warehouse_id = :warehouseId"]
+    params = {"warehouseId": warehouseId}
+    if keyword and keyword.strip():
+        clauses.append("(g.goods_name LIKE :keyword OR g.goods_code LIKE :keyword)")
+        params["keyword"] = f"%{keyword.strip()}%"
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(f"""
+                SELECT wi.warehouse_id AS warehouseId, w.warehouse_name AS warehouseName,
+                       wi.goods_id AS goodsId, g.goods_code AS goodsCode, g.goods_name AS goodsName,
+                       wi.qty AS qty, wi.frozen_qty AS frozenQty,
+                       wi.qty - wi.frozen_qty AS availableQty
+                FROM warehouse_inventory wi
+                LEFT JOIN warehouse w ON wi.warehouse_id = w.warehouse_id
+                JOIN goods g ON wi.goods_id = g.goods_id
+                WHERE {' AND '.join(clauses)}
+                ORDER BY g.goods_code ASC
+            """),
+            params,
+        ).fetchall()
+    return ok([row_dict(row) for row in rows])
+
+
+@router.get("/warehouseLedger")
+def warehouse_ledger(
+    warehouseId: int, goodsId: int | None = None,
+    beginTime: str = "", endTime: str = "",
+):
+    """流水台账：支持仓库、物料、时间区间追溯与期初期末恒等式。"""
+    return ok(_ledger_rows(warehouseId, goodsId, beginTime, endTime))
+
+
+@router.get("/exportWarehouseLedger")
+def export_warehouse_ledger(
+    warehouseId: int, goodsId: int | None = None,
+    beginTime: str = "", endTime: str = "",
+):
+    """导出与查询/报表/汇总完全同源的仓库级台账 CSV。"""
+    rows = _ledger_rows(warehouseId, goodsId, beginTime, endTime)
+    lines = ["物料编码,物料名称,期初,入库,出库,其他变动,期末"]
+    for item in rows:
+        lines.append(",".join([
+            str(item["goodsCode"]), str(item["goodsName"]),
+            str(item["openingQty"]), str(item["inQty"]), str(item["outQty"]),
+            str(item["otherQty"]), str(item["closingQty"]),
+        ]))
+    content = "\ufeff" + "\n".join(lines) + "\n"
+    return Response(content=content, media_type="text/csv; charset=utf-8")

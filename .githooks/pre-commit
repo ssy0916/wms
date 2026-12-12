@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# 提交前硬门禁：Ruff + 关键架构约束。
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+PY="fastapi/.venv/Scripts/python.exe"
+if [ ! -x "$PY" ]; then
+  PY="$(command -v python || true)"
+fi
+
+STAGED_PY="$(git diff --cached --name-only --diff-filter=ACM | grep -E '\.py$' || true)"
+
+if [ -n "$STAGED_PY" ] && command -v ruff >/dev/null 2>&1; then
+  echo "[pre-commit] ruff check staged python files"
+  ruff check $STAGED_PY
+fi
+
+# 库存写入必须走统一服务，禁止路由直接调用底层 change_inventory
+if git diff --cached --name-only --diff-filter=ACM | grep -E '^fastapi/routers/.*\.py$' >/dev/null; then
+  if git diff --cached -U0 -- 'fastapi/routers/*.py' | grep -E '^\+.*change_inventory\(' >/dev/null; then
+    echo "[pre-commit] 禁止在路由层直接调用 change_inventory，请使用 core.stock_service" >&2
+    exit 1
+  fi
+fi
+
+# 幂等/乐观锁相关表必须有迁移脚本
+if [ -f fastapi/migrations/002_idempotency_version_inventory_ai.sql ]; then
+  echo "[pre-commit] migration 002 present"
+else
+  echo "[pre-commit] missing migration 002" >&2
+  exit 1
+fi

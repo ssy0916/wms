@@ -84,6 +84,25 @@ def current_qty(conn, warehouse_id, location_id, goods_id, batch_no=""):
     return int(row[0]) if row else 0
 
 
+def sync_warehouse_inventory(conn, warehouse_id, goods_id):
+    """按仓库+物料汇总库位库存，维护仓库级库存真相（唯一键 uk_wh_goods）。"""
+    totals = conn.execute(
+        text("""
+            SELECT COALESCE(SUM(qty), 0) AS qty, COALESCE(SUM(frozen_qty), 0) AS frozen_qty
+            FROM inventory WHERE warehouse_id = :w AND goods_id = :g
+        """),
+        {"w": warehouse_id, "g": goods_id},
+    ).mappings().first()
+    conn.execute(
+        text("""
+            INSERT INTO warehouse_inventory (warehouse_id, goods_id, qty, frozen_qty)
+            VALUES (:w, :g, :qty, :frozen)
+            ON DUPLICATE KEY UPDATE qty = VALUES(qty), frozen_qty = VALUES(frozen_qty)
+        """),
+        {"w": warehouse_id, "g": goods_id, "qty": int(totals["qty"]), "frozen": int(totals["frozen_qty"])},
+    )
+
+
 def write_log(conn, biz_type, biz_no, warehouse_id, location_id, goods_id,
               batch_no, before_qty, change_qty, after_qty):
     """写入库存流水（调用方需处于事务中）。"""
@@ -152,6 +171,7 @@ def change_inventory(conn, warehouse_id, location_id, goods_id, batch_no,
     before = after - change_qty
     write_log(conn, biz_type, biz_no, warehouse_id, location_id, goods_id,
               batch_no, before, change_qty, after)
+    sync_warehouse_inventory(conn, warehouse_id, goods_id)
     return True, after
 
 

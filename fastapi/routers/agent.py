@@ -25,6 +25,8 @@ from sqlalchemy import delete, func, select, update  # 删除语句 / 计数列 
 
 # 项目内: Agent 组装与元信息 / 配套基础设施 / 聊天记录模型与请求体
 from agent.agents import build_main_agent      # 调度主管构建工厂(闭包捕获本轮事件队列)
+from agent.context import AgentActor, reset_agent_context, set_agent_context  # 工具调用身份上下文
+from core.ai_confirm import validate_confirm_tokens  # 人工确认令牌校验
 from agent.registry import AGENTS, AGENT_MAP   # 团队清单 / 标识->中文名映射
 from core.common import fmt_dt                 # datetime -> 'yyyy-MM-dd HH:mm:ss' 字符串
 from core.config import settings               # Agent 超时/最大步数配置
@@ -77,8 +79,9 @@ def _normalize_steps(steps: list | None) -> list:
 
 
 # ================ 流式响应生成器 ==================
-async def stream_chat(session_id: str, messages: list):
+async def stream_chat(session_id: str, messages: list, actor: AgentActor):
     """SSE 流式对话: 后台消费主管流, 单点 await 统一事件队列按发生时序写出。"""
+    context_token = set_agent_context(actor)  # 真实登录身份注入本轮全部工具调用
     events: asyncio.Queue = asyncio.Queue()       # 统一事件队列(主管外层 + 专家内部)
     main_agent = build_main_agent(events)         # 每轮动态构建主管(闭包捕获本轮队列)
 
@@ -227,6 +230,7 @@ async def stream_chat(session_id: str, messages: list):
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await asyncio.gather(task, return_exceptions=True)
+        reset_agent_context(context_token)  # 防止身份上下文跨请求污染
 
 
 # ================ 接口 ==================
@@ -262,8 +266,20 @@ def chat(body: ChatRequest, login_user: LoginUserDep, db: DbDep):
         .order_by(ChatMessage.message_id)  # 根据消息ID正序排序
     ).scalars().all()
     messages = [{"role": m.role, "content": m.content} for m in rows]  # 实现多轮记忆
+    confirmed = validate_confirm_tokens(login_user.userId, body.confirmations)  # 仅核验属于当前用户的令牌
+    actor = AgentActor(
+        user_id=int(login_user.userId),
+        username=(
+            (getattr(login_user.user, "userName", None) if login_user.user else None)
+            or getattr(login_user, "userName", None)
+            or str(login_user.userId)
+        ),
+        role=login_user.role or "user",
+        session_id=body.sessionId,
+        confirmed=confirmed,
+    )
     return StreamingResponse(
-        stream_chat(body.sessionId, messages),  # 事件生成器
+        stream_chat(body.sessionId, messages, actor),  # 事件生成器
         media_type="text/event-stream",  # SSE标准媒体类型
         headers={  # 禁代理缓冲, 否则前端收不到实时步骤
             "Cache-Control": "no-cache",  # 禁用客户端缓存

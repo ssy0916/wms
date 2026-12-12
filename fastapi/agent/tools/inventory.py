@@ -68,16 +68,18 @@ def search_goods(keyword: str) -> str:
         return f"未找到与[{kw}]匹配的商品"
 
     items = []  # 组装商品明细列表
-    {  # 每个商品一个字典, 键名用中文便于大模型直接理解字段含义
-            "商品ID": g.goods_id,  # 商品ID
-            "编码": g.goods_code,  # 商品ID
-            "名称": g.goods_name,  # 商品名称
-            "分类": c.category_name,  # 所属分类名称(来自 join 的分类表)
-            "规格": g.spec or "",  # 规格型号(可空字段兜底为空串, 避免 None 字样)
-            "单位": g.unit or "",  # 基本单位: 个/条/盒/米...
-            "安全库存下限": g.min_stock,  # 安全库存下限(低库存预警的比较基准)
-            "库存上限": g.max_stock if g.max_stock is not None else "不设上限",  # NULL 表示不设上限
-        }
+    for g, c in rows:  # 每个商品一个字典, 键名用中文便于大模型直接理解字段含义
+        items.append({
+            "商品ID": g.goods_id,
+            "编码": g.goods_code,
+            "名称": g.goods_name,
+            "分类": c.category_name,
+            "规格": g.spec or "",
+            "单位": g.unit or "",
+            "安全库存下限": g.min_stock,
+            "库存上限": g.max_stock if g.max_stock is not None else "不设上限",
+        })
+    return json.dumps({"商品数": len(items), "商品列表": items}, ensure_ascii=False)
 
 @tool # 注册为一个langchain工具
 def query_inventory(goods_name: str = "", warehouse_name: str = "", batch_no: str = "") -> str:
