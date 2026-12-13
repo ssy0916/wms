@@ -1,6 +1,8 @@
 # WMS 仓储管理系统（含多 Agent 智能助手）
 
-基于 **Vue 3 + FastAPI + MySQL + LangChain** 的仓储管理系统，内置一个由「调度主管 + 4 位领域专家」组成的多 Agent 智能助手，支持 SSE 流式对话、步骤级时间线展示和代建单据草稿。
+基于 **Vue 3 + FastAPI + SQLite + LangChain** 的仓储管理系统，内置一个由「调度主管 + 4 位领域专家」组成的多 Agent 智能助手，支持 SSE 流式对话、步骤级时间线展示和代建单据草稿。
+
+数据库使用 **SQLite 单文件库**（`fastapi/data/wms.db`）：无需安装 MySQL、无需启动数据库服务、无需配置账号/密码/IP/端口，首次启动自动建库建表并写入演示数据。
 
 ## 功能概览
 
@@ -22,24 +24,23 @@
 | 端 | 技术 |
 | --- | --- |
 | 前端 | Vue 3、Vite、Pinia、Vue Router、Tailwind CSS 4、ECharts、wangeditor |
-| 后端 | FastAPI、SQLAlchemy 2.x、PyMySQL、bcrypt、PyJWT、pydantic-settings |
+| 后端 | FastAPI、SQLAlchemy 2.x、bcrypt、PyJWT、pydantic-settings |
 | AI | LangChain 1.x（`create_agent`）、langchain-openai（OpenAI 兼容协议，默认接 DeepSeek） |
-| 数据库 | MySQL 8.x（utf8mb4） |
+| 数据库 | SQLite（Python 内置 sqlite3 驱动，WAL 模式 + BEGIN IMMEDIATE 写事务） |
 
 ## 目录结构
 
 ```
 wms/
-├── fast.sql              # MySQL 建库建表 + 演示数据脚本
 ├── fastapi/              # 后端
-│   ├── main.py           # 应用入口（启动校验、中间件、异常处理、路由注册）
+│   ├── main.py           # 应用入口（启动初始化、中间件、异常处理、路由注册）
 │   ├── .env              # 唯一配置入口（不入库，见 .env.example）
-│   ├── core/             # 配置 / 数据库 / 依赖注入 / 异常 / 统一响应 / 安全与库存原子操作
-│   ├── models/           # ORM 模型（wms 业务表 + chat 会话表 + sys_user 用户表）
+│   ├── core/             # 配置 / SQLite 连接 / 自动建库与演示数据(init_db) / 依赖注入 / 库存原子操作
+│   ├── data/             # SQLite 数据库文件（wms.db 开发库 / wms_test.db 测试库，运行时生成）
+│   ├── models/           # ORM 模型（wms 业务表 + chat 会话表 + sys_user 用户表 + menu 菜单表）
 │   ├── routers/          # REST 路由（/auth/* 认证 + /wms/* 业务 + /agent/* 智能助手）
 │   ├── schemas/          # 请求体 / 登录身份视图对象
-│   ├── migrations/       # SQL 迁移脚本（用户表、库存约束）
-│   ├── tests/            # pytest 测试（独立 wms_test 库）
+│   ├── tests/            # pytest 测试（独立 data/wms_test.db，自动建库与清理）
 │   └── agent/            # 多 Agent：llm 单例 / 专家组装 / 注册表 / tools 数据工具
 └── vue/                  # 前端
     └── src/
@@ -52,15 +53,13 @@ wms/
 
 ### 1. 准备数据库
 
-```sql
-CREATE DATABASE wms DEFAULT CHARSET utf8mb4;
-```
+**无需任何数据库安装与配置。** 后端首次启动时自动完成：
 
-然后把 `fast.sql` 导入 `wms` 库（注意脚本头部的源库名是 `fast`，导入时请选择 `wms` 库）：
+1. 创建 `fastapi/data/` 目录与 `data/wms.db` 数据库文件；
+2. 按 ORM 模型创建全部业务表、唯一索引与 CHECK 约束；
+3. 空库时写入演示账号与基础数据（后续启动不会重复插入或覆盖用户数据）。
 
-```bash
-mysql -u root -p wms < fast.sql
-```
+数据库文件默认位置为 `fastapi/data/wms.db`，可在 `.env` 中通过 `DB_PATH` 自定义（一般无需修改）。
 
 ### 2. 配置后端
 
@@ -73,7 +72,7 @@ cp .env.example .env   # 然后编辑 .env 填入实际值
 
 | 配置 | 说明 |
 | --- | --- |
-| `DB_HOST/DB_PORT/DB_USER/DB_PASSWORD/DB_NAME` | MySQL 连接信息 |
+| `DB_PATH` | （可选）SQLite 数据库文件路径，默认 `./data/wms.db` |
 | `TOKEN_SECRET` / `TOKEN_EXPIRE_MINUTES` | JWT 签名密钥（随机长串）与有效期（分钟） |
 | `CORS_ALLOW_ORIGINS` | 跨域白名单，逗号分隔；生产收紧为实际域名 |
 | `AGENT_CHAT_TIMEOUT_SECONDS` / `AGENT_MAX_STEPS` | Agent 单轮总超时（默认 120 秒）/ 最大步骤数（默认 80） |
@@ -81,21 +80,14 @@ cp .env.example .env   # 然后编辑 .env 填入实际值
 
 ### 2.1 认证与初始账号
 
-`fast.sql` 已包含 `sys_user` 表及两个种子用户（密码均为 **bcrypt 哈希**，部署后请立即改密）：
+首次启动自动创建 `sys_user` 表及两个种子用户（密码均为 **bcrypt 哈希**，部署后请立即改密）：
 
 | 用户名 | 密码 | 角色 | 权限 |
 | --- | --- | --- | --- |
 | `admin` | `admin123` | admin | 全部读写、审核、执行、删除 |
 | `user` | `user123` | user | 全部查询接口只读，写操作返回 403 |
 
-已有数据库可执行增量迁移（幂等的用户表创建 + 库存 CHECK 约束）：
-
-```bash
-mysql -u root -p wms < fastapi/migrations/001_auth_and_constraints.sql
-mysql -u root -p wms < fastapi/migrations/002_idempotency_version_inventory_ai.sql
-```
-
-> 迁移脚本沿用 `fast.sql` 中已生成的 bcrypt 哈希，不会重置用户密码。
+> 种子数据仅在空库（`sys_user` 无记录）时写入一次，重启不会重置密码或覆盖业务数据。
 
 接口：
 
@@ -115,7 +107,7 @@ pip install -r requirements.txt
 python main.py        # 或 uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-启动时会先校验数据库连接，失败会直接退出并打印原因。接口文档：<http://localhost:8000/docs>
+启动时会自动初始化 SQLite 数据库（建库建表 + 空库播种演示数据），失败会直接退出并打印原因。接口文档：<http://localhost:8000/docs>
 
 ### 4. 启动前端
 
@@ -168,20 +160,21 @@ main_agent（调度主管，每轮请求动态构建）
 - **识单入口**：`/agent/document/recognize` 只返回物料候选与置信度，`/agent/document/confirm` 人工确认后幂等生成草稿。
 - 入库/出库/调整/移库/盘点底层统一走 `core/stock.py::change_inventory`：
   - 扣减用 `UPDATE ... WHERE qty - frozen_qty + delta >= 0` 条件更新 + `rowcount` 校验，冻结库存不可出库，并发下不会超卖；
-  - 增加用 `INSERT ... ON DUPLICATE KEY UPDATE` 原子累加，避免并发首次入库唯一键冲突；
-  - 单据执行用 `SELECT ... FOR UPDATE` 锁单 + `UPDATE ... WHERE status=2` 条件流转校验行数，重复提交只生效一次；
+  - 增加用 SQLite `INSERT ... ON CONFLICT DO UPDATE`（唯一键 `uk_inv`）原子累加，避免并发首次入库唯一键冲突；
+  - 所有事务以 **BEGIN IMMEDIATE** 开始（`core/database.py` 的 `begin` 事件钩子），写事务在 SQLite 内串行执行，替代原 MySQL `SELECT ... FOR UPDATE` 行锁；再配合 `UPDATE ... WHERE status=2 AND version=:v` 条件流转校验行数，重复提交只生效一次；
+  - `busy_timeout=15000` + WAL 模式：写锁竞争时等待锁释放而非立即报错，读写不互斥；
   - 任一条明细失败抛异常让 `engine.begin()` **整体回滚**，库存与流水在同一事务内一致；
-  - 数据库层补充 `qty >= 0`、`frozen_qty >= 0`、`frozen_qty <= qty` 与唯一索引约束。
+  - 数据库层保留 `qty >= 0`、`frozen_qty >= 0`、`frozen_qty <= qty` CHECK 约束与唯一索引（由 ORM 模型 `__table_args__` 声明，建库时自动创建）。
 - Agent 写操作仅创建**草稿单**（status=0），不直接改动库存；带总超时、最大步数、参数边界钳制，SSE 断开会取消后台任务并清理会话连接；聊天会话按 `user_id` 隔离，越权返回业务异常。
 
 ## 测试
 
-测试使用独立的 `wms_test` 库（由 `tests/conftest.py` 从 `fast.sql` 自动重建），不会改动开发库 `wms`：
+测试使用独立的 SQLite 测试库 `fastapi/data/wms_test.db`（`tests/conftest.py` 自动建库、播种并在会话结束清理），不依赖任何数据库服务，不会改动开发库 `data/wms.db`：
 
 ```bash
 cd fastapi
 .venv/Scripts/python.exe -m pip install -r requirements-dev.txt
-PYTHONPATH=. .venv/Scripts/python.exe -m pytest tests -q   # 23 个用例
+PYTHONPATH=. .venv/Scripts/python.exe -m pytest tests -q   # 26 个用例（含 SQLite 并发/锁竞争/会话隔离专项）
 PYTHONPATH=. .venv/Scripts/python.exe -m pytest tests -q --cov=. --cov-report=term-missing --cov-fail-under=35
 ruff check fastapi
 ```
@@ -189,14 +182,29 @@ ruff check fastapi
 启用本地 hooks：`bash .githooks/install-hooks.sh`。固定 SHA 验收：`python scripts/check_ci_green.py --target-sha <完整40位SHA> --json`。
 详细差距分析、接口变更与验收标准见 `docs/WMS_ENHANCEMENT_REPORT.md`。
 
+## 数据库备份
+
+数据库就是单个文件 `fastapi/data/wms.db`，备份方式任选：
+
+```bash
+# 方式一：停止后端后直接复制文件（最简单）
+cp fastapi/data/wms.db fastapi/data/wms.db.bak
+
+# 方式二：在线备份（不停止服务，使用 SQLite 备份 API，自动处理 WAL）
+python -c "import sqlite3; src=sqlite3.connect('fastapi/data/wms.db'); dst=sqlite3.connect('wms_backup.db'); src.backup(dst); dst.close(); src.close()"
+```
+
+恢复：停止后端，用备份文件替换 `fastapi/data/wms.db`（同时删除残留的 `wms.db-wal` / `wms.db-shm`），再重启即可。
+
 ## 安全说明
 
 - **`.env` 已被 `.gitignore` 忽略**，真实密码/密钥只存在于本地；仓库中只提交 `.env.example` 模板。
-- 如果 `.env` 曾经进入过 Git 历史或被分享过，请**立即轮换数据库密码和 API 密钥**（改 `.gitignore` 无法清除历史）。
+- 如果 `.env` 曾经进入过 Git 历史或被分享过，请**立即轮换 API 密钥**（改 `.gitignore` 无法清除历史）。
 - 初始账号密码为演示值，生产部署前务必改密或停用种子账号；`TOKEN_SECRET` 变更后所有旧令牌立即失效。
 - 登出由前端清除令牌；服务端 JWT 到期自动失效，账号停用会令未过期令牌立即失效。
 
 ## 已知待办
 
-- 数据库迁移目前使用 `fastapi/migrations/*.sql` 增量脚本，尚未引入 Alembic 版本管理。
+- 数据库结构由 ORM 模型全量建表（新库零配置）；已有库的结构增量升级尚未引入 Alembic 版本管理。
+- SQLite 为单写者模型：写事务串行执行（BEGIN IMMEDIATE + busy_timeout），适合中小规模部署；高并发写入场景建议迁移到客户端-服务器型数据库。
 - 生产部署建议：`DOCS_ENABLED=false`、CORS 白名单收紧为实际域名、拆分前后端静态托管。

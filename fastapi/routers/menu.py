@@ -17,7 +17,7 @@ SELECT_COLUMNS = """
     component,
     menu_type AS menuType,
     icon,
-    DATE_FORMAT(create_time, '%Y-%m-%d %H:%i:%s') AS createTime
+    strftime('%Y-%m-%d %H:%M:%S', create_time) AS createTime
 """
 
 

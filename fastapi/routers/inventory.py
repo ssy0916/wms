@@ -38,8 +38,8 @@ INVENTORY_COLUMNS = """
     i.qty AS qty,
     i.frozen_qty AS frozenQty,
     (i.qty - i.frozen_qty) AS availableQty,
-    DATE_FORMAT(i.create_time, '%Y-%m-%d %H:%i:%s') AS createTime,
-    DATE_FORMAT(i.update_time, '%Y-%m-%d %H:%i:%s') AS updateTime
+    strftime('%Y-%m-%d %H:%M:%S', i.create_time) AS createTime,
+    strftime('%Y-%m-%d %H:%M:%S', i.update_time) AS updateTime
 """
 
 FROM_INVENTORY = """
@@ -169,7 +169,7 @@ def select_log_by_goods_id(goodsId: int, pageNum: int = 1, pageSize: int = 10):
                        log.goods_id AS goodsId, g.goods_name AS goodsName,
                        log.batch_no AS batchNo, log.before_qty AS beforeQty,
                        log.change_qty AS changeQty, log.after_qty AS afterQty,
-                       DATE_FORMAT(log.create_time, '%Y-%m-%d %H:%i:%s') AS createTime
+                       strftime('%Y-%m-%d %H:%M:%S', log.create_time) AS createTime
                 FROM inventory_log log
                 LEFT JOIN warehouse w ON log.warehouse_id = w.warehouse_id
                 LEFT JOIN location l ON log.location_id = l.location_id
@@ -240,7 +240,7 @@ def select_inventory_log_list(
                        log.before_qty AS beforeQty,
                        log.change_qty AS changeQty,
                        log.after_qty AS afterQty,
-                       DATE_FORMAT(log.create_time, '%Y-%m-%d %H:%i:%s') AS createTime
+                       strftime('%Y-%m-%d %H:%M:%S', log.create_time) AS createTime
                 FROM inventory_log log
                 LEFT JOIN warehouse w ON log.warehouse_id = w.warehouse_id
                 LEFT JOIN location l ON log.location_id = l.location_id
@@ -553,7 +553,7 @@ def select_stock_check_detail(check_id: int):
                        t.category_id AS categoryId, gc.category_name AS categoryName,
                        t.goods_ids AS goodsIds, t.total_items AS totalItems,
                        t.status AS status, t.create_by AS createBy,
-                       DATE_FORMAT(t.create_time, '%Y-%m-%d %H:%i:%s') AS createTime,
+                       strftime('%Y-%m-%d %H:%M:%S', t.create_time) AS createTime,
                        t.remark AS remark
                 FROM stock_check t
                 LEFT JOIN warehouse w ON t.warehouse_id = w.warehouse_id
@@ -746,7 +746,7 @@ def select_adjust_list(
         t.batch_no AS batchNo, t.before_qty AS beforeQty,
         t.change_qty AS changeQty, t.after_qty AS afterQty,
         t.reason AS reason, t.create_by AS createBy,
-        DATE_FORMAT(t.create_time, '%Y-%m-%d %H:%i:%s') AS createTime,
+        strftime('%Y-%m-%d %H:%M:%S', t.create_time) AS createTime,
         t.remark AS remark
         """,
         """
@@ -777,7 +777,7 @@ def select_transfer_list(
         t.to_location_id AS toLocationId, tl.location_code AS toLocationCode,
         t.goods_id AS goodsId, g.goods_name AS goodsName, g.goods_code AS goodsCode,
         t.batch_no AS batchNo, t.qty AS qty, t.create_by AS createBy,
-        DATE_FORMAT(t.create_time, '%Y-%m-%d %H:%i:%s') AS createTime,
+        strftime('%Y-%m-%d %H:%M:%S', t.create_time) AS createTime,
         t.remark AS remark
         """,
         """
@@ -829,7 +829,7 @@ def select_check_list(
         t.category_id AS categoryId, gc.category_name AS categoryName,
         t.goods_ids AS goodsIds, t.total_items AS totalItems, t.status AS status,
         t.create_by AS createBy,
-        DATE_FORMAT(t.create_time, '%Y-%m-%d %H:%i:%s') AS createTime,
+        strftime('%Y-%m-%d %H:%M:%S', t.create_time) AS createTime,
         t.remark AS remark
     """
     offset, limit = page_params(pageNum, pageSize)

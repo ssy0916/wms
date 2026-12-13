@@ -34,7 +34,7 @@ SELECT_COLUMNS = """
     so.version AS version,
     so.request_id AS requestId,
     so.create_by AS createBy,
-    DATE_FORMAT(so.create_time, '%Y-%m-%d %H:%i:%s') AS createTime,
+    strftime('%Y-%m-%d %H:%M:%S', so.create_time) AS createTime,
     so.remark AS remark,
     w.warehouse_name AS warehouseName,
     c.customer_name AS customerName
@@ -277,7 +277,7 @@ def update_stock_out(request: Request, login_user: LoginUserDep, data: dict = Bo
         if error:
             return fail(400, error)
         row = conn.execute(
-            text("SELECT stock_out_no, status, version FROM stock_out WHERE stock_out_id = :id FOR UPDATE"),
+            text("SELECT stock_out_no, status, version FROM stock_out WHERE stock_out_id = :id"),
             {"id": stock_out_id},
         ).fetchone()
         if not row:
@@ -354,7 +354,7 @@ def _change_status(stock_out_id, target, allowed, action, request, login_user, d
 
     def _apply(conn):
         row = conn.execute(
-            text("SELECT stock_out_no, status, version FROM stock_out WHERE stock_out_id = :id FOR UPDATE"),
+            text("SELECT stock_out_no, status, version FROM stock_out WHERE stock_out_id = :id"),
             {"id": stock_out_id},
         ).fetchone()
         if not row:
@@ -401,7 +401,7 @@ def cancel_stock_out(stock_out_id: int, request: Request, login_user: LoginUserD
 
 @router.put("/executeStockOut/{stock_out_id}")
 def execute_stock_out(stock_out_id: int, request: Request, login_user: LoginUserDep, data: dict | None = Body(default=None)):
-    """执行出库：行锁 + 原子扣减 + 条件状态更新 + 乐观锁 + 操作记录。"""
+    """执行出库：BEGIN IMMEDIATE 写事务 + 原子扣减 + 条件状态更新 + 乐观锁 + 操作记录。"""
     request_id = pick_request_id(request, data)
     expected_version = pick_version(request, data)
 
@@ -409,7 +409,7 @@ def execute_stock_out(stock_out_id: int, request: Request, login_user: LoginUser
         master = conn.execute(
             text("""
                 SELECT stock_out_no, warehouse_id, status, version
-                FROM stock_out WHERE stock_out_id = :id FOR UPDATE
+                FROM stock_out WHERE stock_out_id = :id
             """),
             {"id": stock_out_id},
         ).fetchone()

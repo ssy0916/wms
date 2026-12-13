@@ -15,7 +15,7 @@ SELECT_COLUMNS = """
     w.warehouse_code AS warehouseCode,
     w.warehouse_name AS warehouseName,
     w.address,
-    DATE_FORMAT(w.create_time, '%Y-%m-%d %H:%i:%s') AS createTime,
+    strftime('%Y-%m-%d %H:%M:%S', w.create_time) AS createTime,
     w.remark
 """
 

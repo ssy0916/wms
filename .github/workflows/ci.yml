@@ -9,24 +9,7 @@ on:
 jobs:
   backend-quality:
     runs-on: ubuntu-latest
-    services:
-      mysql:
-        image: mysql:8.0
-        env:
-          MYSQL_ROOT_PASSWORD: test
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -ptest"
-          --health-interval=10s
-          --health-timeout=5s
-          --health-retries=10
     env:
-      DB_HOST: 127.0.0.1
-      DB_PORT: 3306
-      DB_USER: root
-      DB_PASSWORD: test
-      DB_NAME: wms
       TOKEN_HEADER: Authorization
       TOKEN_SECRET: ci-only-secret-do-not-use-in-production
       TOKEN_EXPIRE_MINUTES: 300
@@ -49,10 +32,6 @@ jobs:
         env:
           PYTHONPATH: .
         run: python -m pytest tests -q --cov=. --cov-report=xml --cov-report=term-missing --cov-fail-under=35
-      - name: Validate migration files
-        run: |
-          test -s fastapi/migrations/001_auth_and_constraints.sql
-          test -s fastapi/migrations/002_idempotency_version_inventory_ai.sql
       - name: Upload coverage
         uses: actions/upload-artifact@v4
         with:

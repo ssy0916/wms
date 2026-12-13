@@ -67,6 +67,9 @@ def request_hash(payload: Any) -> str:
 def _stale_processing(row) -> bool:
     """处理中记录超过 2 分钟视为悬挂，允许同 request_id 重试。"""
     created = row[4]
+    if isinstance(created, str):
+        # SQLite 原生 SQL 查询返回字符串，解析为 datetime 再判断
+        created = datetime.fromisoformat(created)
     if not isinstance(created, datetime):
         return True
     return datetime.now() - created > timedelta(minutes=2)
@@ -142,7 +145,7 @@ def run_idempotent(
                     UPDATE idempotency_record
                     SET status = :status, response_json = :resp,
                         resource_type = :rtype, resource_id = :rid2,
-                        version = version + 1
+                        version = version + 1, update_time = datetime('now', 'localtime')
                     WHERE request_id = :rid
                 """),
                 {

@@ -19,6 +19,9 @@ dist/
 # ===== 上传文件与运行时产物 =====
 fastapi/file/
 
+# ===== SQLite 数据库文件（运行时生成，禁止提交）=====
+fastapi/data/
+
 # ===== WorkBuddy 项目数据（含工作日志，禁止提交）=====
 .workbuddy/
 .github/modernize/

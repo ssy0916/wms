@@ -4,6 +4,9 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import text
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+from models.wms import Inventory, WarehouseInventory
 
 
 def parse_int(value, field_name="ID"):
@@ -93,14 +96,20 @@ def sync_warehouse_inventory(conn, warehouse_id, goods_id):
         """),
         {"w": warehouse_id, "g": goods_id},
     ).mappings().first()
-    conn.execute(
-        text("""
-            INSERT INTO warehouse_inventory (warehouse_id, goods_id, qty, frozen_qty)
-            VALUES (:w, :g, :qty, :frozen)
-            ON DUPLICATE KEY UPDATE qty = VALUES(qty), frozen_qty = VALUES(frozen_qty)
-        """),
-        {"w": warehouse_id, "g": goods_id, "qty": int(totals["qty"]), "frozen": int(totals["frozen_qty"])},
+    # SQLite 原生 Upsert：ON CONFLICT (warehouse_id, goods_id) 对应唯一键 uk_wh_goods
+    stmt = sqlite_insert(WarehouseInventory).values(
+        warehouse_id=warehouse_id, goods_id=goods_id,
+        qty=int(totals["qty"]), frozen_qty=int(totals["frozen_qty"]),
     )
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["warehouse_id", "goods_id"],
+        set_={
+            "qty": stmt.excluded.qty,
+            "frozen_qty": stmt.excluded.frozen_qty,
+            "update_time": text("datetime('now', 'localtime')"),
+        },
+    )
+    conn.execute(stmt)
 
 
 def write_log(conn, biz_type, biz_no, warehouse_id, location_id, goods_id,
@@ -130,10 +139,13 @@ def change_inventory(conn, warehouse_id, location_id, goods_id, batch_no,
     原子变更库存并写流水（调用方必须处于事务中，如 engine.begin()）。
 
     可靠性保证：
+    - 调用方事务由 core/database.py 统一以 BEGIN IMMEDIATE 开始，写事务串行化，
+      替代原 MySQL SELECT ... FOR UPDATE 行锁；
     - 扣减使用「条件 UPDATE + rowcount 校验」：可用量 = qty - frozen_qty，
       条件在数据库内原子判定，并发扣减不会超卖，冻结库存不会被出库；
-    - 增加使用 INSERT ... ON DUPLICATE KEY UPDATE 原子累加，行不存在时并发插入不冲突；
-    - 行锁由 UPDATE 持有到事务提交，随后读变动后数量写流水，流水与库存同一事务；
+    - 增加使用 SQLite INSERT ... ON CONFLICT DO UPDATE 原子累加（唯一键 uk_inv），
+      行不存在时并发插入不冲突；
+    - 事务内随后读变动后数量写流水，流水与库存同一事务；
     - 任一步异常由调用方事务整体回滚（调用方不得在部分变更后 return fail()）。
     返回 (成功与否, 变动后数量或错误信息)。
     """
@@ -146,7 +158,7 @@ def change_inventory(conn, warehouse_id, location_id, goods_id, batch_no,
         result = conn.execute(
             text("""
                 UPDATE inventory
-                SET qty = qty + :delta
+                SET qty = qty + :delta, update_time = datetime('now', 'localtime')
                 WHERE warehouse_id = :w AND location_id = :l
                   AND goods_id = :g AND batch_no = :b
                   AND qty - frozen_qty + :delta >= 0
@@ -156,16 +168,20 @@ def change_inventory(conn, warehouse_id, location_id, goods_id, batch_no,
         if result.rowcount != 1:
             return False, "可用库存不足（冻结库存不可出库），无法完成操作"
     else:
-        # 唯一键 uk_inv 保证并发新增/累加均落在同一行
-        conn.execute(
-            text("""
-                INSERT INTO inventory
-                    (warehouse_id, location_id, goods_id, batch_no, qty, frozen_qty)
-                VALUES (:w, :l, :g, :b, :delta, 0)
-                ON DUPLICATE KEY UPDATE qty = qty + :delta
-            """),
-            params,
+        # 唯一键 uk_inv 保证并发新增/累加均落在同一行（SQLite 原子 Upsert）
+        stmt = sqlite_insert(Inventory).values(
+            warehouse_id=warehouse_id, location_id=location_id,
+            goods_id=goods_id, batch_no=batch_no,
+            qty=change_qty, frozen_qty=0,
         )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["warehouse_id", "location_id", "goods_id", "batch_no"],
+            set_={
+                "qty": Inventory.qty + change_qty,
+                "update_time": text("datetime('now', 'localtime')"),
+            },
+        )
+        conn.execute(stmt)
 
     after = current_qty(conn, warehouse_id, location_id, goods_id, batch_no)
     before = after - change_qty

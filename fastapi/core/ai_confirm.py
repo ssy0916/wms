@@ -21,7 +21,7 @@ def issue_confirm_token(db, user_id, session_id, capability, payload, confidence
         """),
         {
             "token": token, "uid": user_id, "sid": session_id, "cap": capability,
-            "hash": request_hash(payload), "confidence": Decimal(str(confidence)),
+            "hash": request_hash(payload), "confidence": float(Decimal(str(confidence))),
             "expires": datetime.now() + timedelta(minutes=minutes),
         },
     )
@@ -54,7 +54,7 @@ def consume_confirm_token(conn, token, user_id, capability, payload) -> bool:
     row = conn.execute(
         text("""
             SELECT user_id, capability, payload_hash, status, expires_at
-            FROM ai_confirmation WHERE confirm_token = :token FOR UPDATE
+            FROM ai_confirmation WHERE confirm_token = :token
         """),
         {"token": token},
     ).fetchone()
@@ -62,7 +62,11 @@ def consume_confirm_token(conn, token, user_id, capability, payload) -> bool:
         return False
     if row[0] != user_id or row[1] != capability or row[2] != request_hash(payload):
         return False
-    if row[3] != 0 or row[4] <= datetime.now():
+    expires_at = row[4]
+    if isinstance(expires_at, str):
+        # SQLite 原生 SQL 查询返回字符串（无 ORM 类型加工），转 datetime 后再比较
+        expires_at = datetime.fromisoformat(expires_at)
+    if row[3] != 0 or expires_at <= datetime.now():
         return False
     result = conn.execute(
         text("UPDATE ai_confirmation SET status = 1 WHERE confirm_token = :token AND status = 0"),

@@ -267,6 +267,7 @@ def chat(body: ChatRequest, login_user: LoginUserDep, db: DbDep):
     ).scalars().all()
     messages = [{"role": m.role, "content": m.content} for m in rows]  # 实现多轮记忆
     confirmed = validate_confirm_tokens(login_user.userId, body.confirmations)  # 仅核验属于当前用户的令牌
+    db.close()  # SSE 流式响应期间不再用库：立即归还连接，避免读事务长期占用 SQLite 写锁
     actor = AgentActor(
         user_id=int(login_user.userId),
         username=(

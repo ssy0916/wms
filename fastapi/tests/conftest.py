@@ -1,58 +1,69 @@
 """
-测试基础设施：独立的 wms_test 数据库，绝不触碰开发库 wms。
+测试基础设施：独立的 SQLite 测试库 data/wms_test.db，绝不触碰开发库 data/wms.db。
 
-- 在任何应用模块导入前把 DB_NAME 指向 wms_test（环境变量优先于 .env）；
-- 重建测试库并从 fast.sql 导入完整表结构与演示数据；
-- 测试通过 TestClient 走真实 FastAPI 中间件、依赖注入与 MySQL 事务。
+- 在任何应用模块导入前把 DB_PATH 指向测试库（环境变量优先于 .env）；
+- 删除旧测试库文件后，用与应用首次启动相同的 init_database() 自动建表并写入演示数据；
+- 测试通过 TestClient 走真实 FastAPI 中间件、依赖注入与 SQLite 事务（BEGIN IMMEDIATE）；
+- 会话结束释放连接池并清理测试库文件（含 -wal/-shm）。
 """
 
+import gc
 import os
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-os.environ["DB_NAME"] = "wms_test"
+TEST_DB_FILE = ROOT / "data" / "wms_test.db"
+os.environ["DB_PATH"] = str(TEST_DB_FILE)
 os.environ["TOKEN_SECRET"] = "test-only-secret-do-not-use-in-production"
 
-import pymysql  # noqa: E402
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from sqlalchemy import text  # noqa: E402
 
-from core.config import settings  # noqa: E402
+from core.database import engine  # noqa: E402
+from core.init_db import init_database  # noqa: E402
+from main import app  # noqa: E402
 
-_TEST_DB = "wms_test"
+
+def _remove_test_db() -> None:
+    """删除测试库文件及 WAL/SHM 伴生文件。
+
+    Windows 下连接关闭后文件句柄可能短暂残留，先 dispose + GC，再带重试删除。
+    """
+    engine.dispose()
+    gc.collect()
+    for _ in range(25):
+        try:
+            for suffix in ("", "-wal", "-shm"):
+                path = Path(str(TEST_DB_FILE) + suffix)
+                if path.exists():
+                    path.unlink()
+            return
+        except PermissionError:
+            time.sleep(0.2)
+    for suffix in ("", "-wal", "-shm"):  # 最后尝试，仍失败则显式报错而非静默残留
+        path = Path(str(TEST_DB_FILE) + suffix)
+        if path.exists():
+            path.unlink()
 
 
 def _prepare_test_database() -> None:
-    """用相同的 DB 账号重建测试库，并导入 fast.sql（逐条执行，兼容 PyMySQL）。"""
-    conn = pymysql.connect(
-        host=settings.db_host, port=settings.db_port,
-        user=settings.db_user, password=settings.db_password,
-        charset="utf8mb4", autocommit=True,
-    )
-    try:
-        with conn.cursor() as cur:
-            cur.execute(f"DROP DATABASE IF EXISTS `{_TEST_DB}`")
-            cur.execute(f"CREATE DATABASE `{_TEST_DB}` DEFAULT CHARSET utf8mb4")
-            cur.execute(f"USE `{_TEST_DB}`")
-            script = (ROOT.parent / "fast.sql").read_text(encoding="utf-8")
-            for raw in script.split(";"):
-                stmt = raw.strip()
-                if not stmt:
-                    continue
-                # 忽略纯注释块
-                if all(not line.strip() or line.strip().startswith("--") for line in stmt.splitlines()):
-                    continue
-                cur.execute(stmt)
-    finally:
-        conn.close()
+    """重建测试库：先清空旧文件，再自动建表（含索引/约束）与演示数据。"""
+    engine.dispose()  # 防御：Windows 下被连接占用的文件无法删除
+    _remove_test_db()
+    init_database()
 
 
 _prepare_test_database()
 
-from fastapi.testclient import TestClient  # noqa: E402
-from main import app  # noqa: E402
-from core.database import engine  # noqa: E402
-from sqlalchemy import text  # noqa: E402
 
-import pytest  # noqa: E402
+@pytest.fixture(scope="session", autouse=True)
+def _test_db_cleanup():
+    """测试会话结束：关闭连接池并清理测试库文件，开发库不受影响。"""
+    yield
+    engine.dispose()
+    _remove_test_db()
 
 
 @pytest.fixture(scope="session")

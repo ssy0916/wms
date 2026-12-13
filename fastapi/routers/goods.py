@@ -24,7 +24,7 @@ SELECT_COLUMNS = """
     g.unit,
     g.min_stock AS minStock,
     g.max_stock AS maxStock,
-    DATE_FORMAT(g.create_time, '%Y-%m-%d %H:%i:%s') AS createTime,
+    strftime('%Y-%m-%d %H:%M:%S', g.create_time) AS createTime,
     g.remark,
     COALESCE((SELECT SUM(i.qty) FROM inventory i WHERE i.goods_id = g.goods_id), 0) AS totalQty,
     COALESCE((SELECT SUM(i.qty - i.frozen_qty) FROM inventory i WHERE i.goods_id = g.goods_id), 0) AS availableQty

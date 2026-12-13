@@ -22,9 +22,9 @@ SELECT_COLUMNS = """
     address,
     status,
     create_by AS createBy,
-    DATE_FORMAT(create_time, '%Y-%m-%d %H:%i:%s') AS createTime,
+    strftime('%Y-%m-%d %H:%M:%S', create_time) AS createTime,
     update_by AS updateBy,
-    DATE_FORMAT(update_time, '%Y-%m-%d %H:%i:%s') AS updateTime,
+    strftime('%Y-%m-%d %H:%M:%S', update_time) AS updateTime,
     remark
 """
 
@@ -140,6 +140,7 @@ def update_supplier(data: dict = Body(...)):
                     address = :address,
                     status = :status,
                     update_by = :updateBy,
+                    update_time = datetime('now', 'localtime'),
                     remark = :remark
                 WHERE supplier_id = :supplierId
             """),

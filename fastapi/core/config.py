@@ -23,12 +23,8 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # 数据库
-    db_host: str      # 数据库主机地址
-    db_port: int      # 数据库端口
-    db_user: str      # 数据库用户名
-    db_password: str  # 数据库密码
-    db_name: str      # 连接的数据库名
+    # 数据库（SQLite 文件路径；留空使用默认 fastapi/data/wms.db，测试用 DB_PATH 指向独立测试库）
+    db_path: str | None = None
 
     # JWT 令牌
     token_header: str          # 携带 token 的请求头名称(Authorization)

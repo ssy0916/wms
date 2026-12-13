@@ -23,9 +23,10 @@ from starlette.concurrency import run_in_threadpool
 from uvicorn.config import LOGGING_CONFIG as UVICORN_LOGGING_CONFIG
 
 from core.config import settings
-from core.database import engine
+from core.database import db_file, engine
 from core.deps import get_login_user
 from core.exceptions import ApiError, AuthError, ForbiddenError
+from core.init_db import init_database
 from models.user import ROLE_ADMIN
 from routers import ALL_ROUTERS
 
@@ -44,17 +45,17 @@ _GRAY = "\033[90m"   # 次要/灰色
 _RESET = "\033[0m"   # 颜色重置
 
 
-# ==================== 启动校验 ====================
+# ==================== 启动初始化与校验 ====================
 def check_database() -> None:
-    """启动时校验数据库连接，失败则打印原因并终止启动。"""
-    target = f"mysql://{settings.db_host}:{settings.db_port}/{settings.db_name}"
-    print(f"正在校验数据库连接：{target} ...")
+    """启动时初始化 SQLite：自动建库建表（含索引/约束），空库写入演示账号与基础数据。"""
+    print(f"正在初始化 SQLite 数据库：{db_file} ...")
     try:
+        init_database()  # 幂等：已有表/数据不会重建或覆盖
         with engine.connect() as conn:
-            version = conn.execute(text("SELECT VERSION()")).scalar()
-            print(f"{_GREEN}[OK]{_RESET} 数据库连接正常（MySQL {version}）")
+            version = conn.execute(text("SELECT sqlite_version()")).scalar()
+            print(f"{_GREEN}[OK]{_RESET} 数据库就绪（SQLite {version}）")
     except Exception as e:
-        print(f"{_RED}[FAIL]{_RESET} 数据库连接失败，请检查 fastapi/.env 中的数据库配置")
+        print(f"{_RED}[FAIL]{_RESET} 数据库初始化失败，请检查 fastapi/data 目录是否可写")
         print(f"      原因：{e}")
         # --reload 模式下当前进程是 reloader 的子进程，需先终止主进程再退出
         if parent_process() is not None:

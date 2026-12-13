@@ -34,7 +34,7 @@ SELECT_COLUMNS = """
     si.version AS version,
     si.request_id AS requestId,
     si.create_by AS createBy,
-    DATE_FORMAT(si.create_time, '%Y-%m-%d %H:%i:%s') AS createTime,
+    strftime('%Y-%m-%d %H:%M:%S', si.create_time) AS createTime,
     si.remark AS remark,
     w.warehouse_name AS warehouseName,
     s.supplier_name AS supplierName,
@@ -297,7 +297,7 @@ def update_stock_in(request: Request, login_user: LoginUserDep, data: dict = Bod
         if error:
             return fail(400, error)
         row = conn.execute(
-            text("SELECT stock_in_no, status, version FROM stock_in WHERE stock_in_id = :id FOR UPDATE"),
+            text("SELECT stock_in_no, status, version FROM stock_in WHERE stock_in_id = :id"),
             {"id": stock_in_id},
         ).fetchone()
         if not row:
@@ -377,7 +377,7 @@ def _change_status(stock_in_id, target, allowed, action, request, login_user, da
 
     def _apply(conn):
         row = conn.execute(
-            text("SELECT stock_in_no, status, version FROM stock_in WHERE stock_in_id = :id FOR UPDATE"),
+            text("SELECT stock_in_no, status, version FROM stock_in WHERE stock_in_id = :id"),
             {"id": stock_in_id},
         ).fetchone()
         if not row:
@@ -429,7 +429,7 @@ def cancel_stock_in(stock_in_id: int, request: Request, login_user: LoginUserDep
 
 @router.put("/executeStockIn/{stock_in_id}")
 def execute_stock_in(stock_in_id: int, request: Request, login_user: LoginUserDep, data: dict | None = Body(default=None)):
-    """执行入库：行锁 + 原子库存累加 + 条件状态更新 + 乐观锁 + 操作记录。"""
+    """执行入库：BEGIN IMMEDIATE 写事务 + 原子库存累加 + 条件状态更新 + 乐观锁 + 操作记录。"""
     request_id = pick_request_id(request, data)
     expected_version = pick_version(request, data)
 
@@ -437,7 +437,7 @@ def execute_stock_in(stock_in_id: int, request: Request, login_user: LoginUserDe
         master = conn.execute(
             text("""
                 SELECT stock_in_no, warehouse_id, status, version
-                FROM stock_in WHERE stock_in_id = :id FOR UPDATE
+                FROM stock_in WHERE stock_in_id = :id
             """),
             {"id": stock_in_id},
         ).fetchone()

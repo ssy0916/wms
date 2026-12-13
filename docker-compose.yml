@@ -1,35 +1,16 @@
-# WMS 容器化部署：MySQL 8 + FastAPI 后端 + Vue/Nginx 前端
+# WMS 容器化部署：FastAPI 后端（SQLite）+ Vue/Nginx 前端
 # 启动：docker compose up -d --build
-# 说明：数据库首启自动导入 fast.sql（含 sys_user 与库存约束）
+# 说明：数据库为 SQLite 单文件（容器内 /app/data/wms.db），首启自动建表并写入演示数据，
+#       通过 wms-data 卷持久化；无需 MySQL 服务与账号密码。
 services:
-  mysql:
-    image: mysql:8.0
-    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_bin
-    environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-change_me_please}
-      MYSQL_DATABASE: wms
-    volumes:
-      - mysql-data:/var/lib/mysql
-      - ./fast.sql:/docker-entrypoint-initdb.d/01-fast.sql:ro
-    healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -p$$MYSQL_ROOT_PASSWORD --silent"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-    ports:
-      - "3306:3306"
-
   backend:
     build: ./fastapi
     env_file:
       - ./fastapi/.env
     environment:
-      DB_HOST: mysql          # 覆盖 .env 中的 localhost
-      DB_PORT: 3306
       CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-http://localhost:90,http://127.0.0.1:90}
-    depends_on:
-      mysql:
-        condition: service_healthy
+    volumes:
+      - wms-data:/app/data
     ports:
       - "8000:8000"
 
@@ -41,4 +22,4 @@ services:
       - "90:80"
 
 volumes:
-  mysql-data:
+  wms-data:
