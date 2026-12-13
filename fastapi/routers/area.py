@@ -5,7 +5,7 @@ from decimal import Decimal, InvalidOperation
 from fastapi import APIRouter, Body
 from sqlalchemy import bindparam, text
 
-from core.database import engine
+from core.database import engine, read_engine
 from core.response import fail, ok, table
 
 router = APIRouter(prefix="/wms/area", tags=["库区管理"])
@@ -144,7 +144,7 @@ def select_area_list(
     where, params = _build_where(warehouseId, areaCode, areaName, areaType)
     offset = max(pageNum - 1, 0) * max(pageSize, 1)
     params.update({"offset": offset, "limit": max(pageSize, 1)})
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         total = conn.execute(
             text(f"SELECT COUNT(*) {FROM_AREA} WHERE {where}"), params
         ).scalar()
@@ -161,7 +161,7 @@ def select_area_list(
 
 @router.get("/selectAreaAll")
 def select_area_all():
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} {FROM_AREA} ORDER BY a.warehouse_id ASC, a.area_code ASC")
         ).fetchall()
@@ -170,7 +170,7 @@ def select_area_all():
 
 @router.get("/selectAreaByAreaId/{area_id}")
 def select_area_by_id(area_id: int):
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         row = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} {FROM_AREA} WHERE a.area_id = :id"),
             {"id": area_id},

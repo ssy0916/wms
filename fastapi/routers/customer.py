@@ -8,7 +8,7 @@ from fastapi.responses import StreamingResponse
 from openpyxl import Workbook, load_workbook
 from sqlalchemy import bindparam, text
 
-from core.database import engine
+from core.database import engine, read_engine
 from core.response import fail, ok, table
 
 router = APIRouter(prefix="/wms/customer", tags=["客户管理"])
@@ -53,7 +53,7 @@ def select_customer_list(
     where, params = _build_where(customerName, contact)
     offset = max(pageNum - 1, 0) * max(pageSize, 1)
     params.update({"offset": offset, "limit": max(pageSize, 1)})
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         total = conn.execute(text(f"SELECT COUNT(*) FROM customer WHERE {where}"), params).scalar()
         rows = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} FROM customer WHERE {where} ORDER BY customer_id DESC LIMIT :offset, :limit"),
@@ -64,7 +64,7 @@ def select_customer_list(
 
 @router.get("/selectCustomerByCustomerId/{customer_id}")
 def select_customer_by_id(customer_id: int):
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         row = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} FROM customer WHERE customer_id = :id"), {"id": customer_id}
         ).fetchone()
@@ -129,7 +129,7 @@ def update_customer(data: dict = Body(...)):
 @router.get("/selectCustomerListAll")
 def select_customer_list_all(customerName: str = "", contact: str = ""):
     where, params = _build_where(customerName, contact)
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} FROM customer WHERE {where} ORDER BY customer_id DESC"),
             params,
@@ -220,7 +220,7 @@ async def import_data(file: UploadFile = File(...)):
 @router.get("/export")
 def export_customer(customerName: str = "", contact: str = ""):
     where, params = _build_where(customerName, contact)
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} FROM customer WHERE {where} ORDER BY customer_id DESC"), params
         ).fetchall()

@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Body, Response
 from sqlalchemy import bindparam, text
 
-from core.database import engine
+from core.database import engine, read_engine
 from core.exceptions import ApiError
 from core.response import fail, ok, table
 from core.stock import (
@@ -105,7 +105,7 @@ def select_inventory_list(
     )
     offset, limit = page_params(pageNum, pageSize)
     params.update({"offset": offset, "limit": limit})
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         total = conn.execute(
             text(f"SELECT COUNT(*) {FROM_INVENTORY} WHERE {where}"), params
         ).scalar()
@@ -129,7 +129,7 @@ def select_inventory_all(
     where, params = _inventory_where(
         warehouseId, areaId, locationId, goodsId, batchNo, keyword, ""
     )
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = conn.execute(
             text(f"SELECT {INVENTORY_COLUMNS} {FROM_INVENTORY} WHERE {where} ORDER BY g.goods_code ASC"),
             params,
@@ -141,7 +141,7 @@ def select_inventory_all(
 @router.get("/selectInventoryListByGoodsId/{goods_id}")  # 兼容原 Spring Boot 路径
 def select_inventory_by_goods_id(goods_id: int):
     """某商品在各仓库/库位/批次的库存分布(含可用量)，供库存冻结维度选择。"""
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = conn.execute(
             text(f"""
                 SELECT {INVENTORY_COLUMNS} {FROM_INVENTORY}
@@ -157,7 +157,7 @@ def select_inventory_by_goods_id(goods_id: int):
 def select_log_by_goods_id(goodsId: int, pageNum: int = 1, pageSize: int = 10):
     """某商品的库存流水分页(最新在前)，供商品库存组件使用。"""
     offset, limit = page_params(pageNum, pageSize)
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         total = conn.execute(
             text("SELECT COUNT(*) FROM inventory_log WHERE goods_id = :g"), {"g": goodsId}
         ).scalar()
@@ -220,7 +220,7 @@ def select_inventory_log_list(
     where = " AND ".join(clauses)
     offset, limit = page_params(pageNum, pageSize)
     params.update({"offset": offset, "limit": limit})
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         total = conn.execute(
             text(f"SELECT COUNT(*) FROM inventory_log log WHERE {where}"), params
         ).scalar()
@@ -270,7 +270,7 @@ def select_stock_alert_list(pageNum: int = 1, pageSize: int = 10, alertType: str
     where = " AND ".join(clauses)
     offset, limit = page_params(pageNum, pageSize)
     params.update({"offset": offset, "limit": limit})
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         total = conn.execute(
             text(f"""
                 SELECT COUNT(*) FROM (
@@ -544,7 +544,7 @@ def create_stock_check(data: dict = Body(...)):
 @router.get("/selectStockCheckDetail/{check_id}")
 def select_stock_check_detail(check_id: int):
     """盘点单详情：主表信息 + 库存快照明细。"""
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         master = conn.execute(
             text("""
                 SELECT t.check_id AS checkId, t.check_no AS checkNo, t.scope AS scope,
@@ -716,7 +716,7 @@ def _history_list(table_name, id_column, no_column, select_sql, from_sql, page_n
     where = " AND ".join(clauses)
     offset, limit = page_params(page_num, page_size)
     params.update({"offset": offset, "limit": limit})
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         total = conn.execute(
             text(f"SELECT COUNT(*) {from_sql} WHERE {where}"), params
         ).scalar()
@@ -834,7 +834,7 @@ def select_check_list(
     """
     offset, limit = page_params(pageNum, pageSize)
     params.update({"offset": offset, "limit": limit})
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         total = conn.execute(
             text(f"SELECT COUNT(*) {from_sql} WHERE {where}"), params
         ).scalar()
@@ -864,7 +864,7 @@ def _ledger_rows(warehouse_id, goods_id, begin_time, end_time):
     if goods_id:
         where += " AND log.goods_id = :goodsId"
         params["goodsId"] = goods_id
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = conn.execute(
             text(f"""
                 SELECT log.goods_id AS goodsId, g.goods_code AS goodsCode, g.goods_name AS goodsName,
@@ -902,7 +902,7 @@ def select_warehouse_inventory_list(warehouseId: int, keyword: str = ""):
     if keyword and keyword.strip():
         clauses.append("(g.goods_name LIKE :keyword OR g.goods_code LIKE :keyword)")
         params["keyword"] = f"%{keyword.strip()}%"
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = conn.execute(
             text(f"""
                 SELECT wi.warehouse_id AS warehouseId, w.warehouse_name AS warehouseName,

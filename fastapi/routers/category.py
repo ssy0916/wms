@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Body
 from sqlalchemy import text
 
-from core.database import engine
+from core.database import engine, read_engine
 from core.response import fail, ok
 
 router = APIRouter(prefix="/wms/category", tags=["商品分类"])
@@ -52,7 +52,7 @@ def _build_tree(rows):
 
 @router.get("/selectCategoryList")
 def select_category_list(categoryName: str = ""):
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = _fetch_all(conn, categoryName)
     records = [_row_dict(r) for r in rows]
     for record in records:
@@ -68,7 +68,7 @@ def select_category_list(categoryName: str = ""):
 
 @router.get("/selectCategoryByCategoryId/{category_id}")
 def select_category_by_id(category_id: int):
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         row = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} FROM goods_category WHERE category_id = :id"), {"id": category_id}
         ).fetchone()
@@ -82,7 +82,7 @@ def select_category_by_id(category_id: int):
 @router.get("/treeSelect")
 def tree_select():
     """供父分类下拉/树形选择使用。"""
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = _fetch_all(conn)
     return ok(_build_tree(rows))
 

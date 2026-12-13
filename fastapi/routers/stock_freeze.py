@@ -9,7 +9,7 @@ from datetime import datetime
 from fastapi import APIRouter, Body
 from sqlalchemy import text
 
-from core.database import engine
+from core.database import engine, read_engine
 from core.exceptions import ApiError
 from core.response import fail, ok, table
 from core.stock import clean_text, exists, next_no, parse_int, row_dict
@@ -106,7 +106,7 @@ def select_stock_freeze_list(
     where = " AND ".join(clauses)
     offset = max(pageNum - 1, 0) * max(pageSize, 1)
     params.update({"offset": offset, "limit": max(pageSize, 1)})
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         total = conn.execute(
             text(f"SELECT COUNT(*) {FROM_JOIN} WHERE {where}"), params
         ).scalar()
@@ -120,7 +120,7 @@ def select_stock_freeze_list(
 
 @router.get("/selectStockFreezeByFreezeId/{freeze_id}")
 def select_stock_freeze_by_id(freeze_id: int):
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         row = conn.execute(
             text(f"SELECT {FREEZE_COLUMNS} {FROM_JOIN} WHERE sf.freeze_id = :id"),
             {"id": freeze_id},

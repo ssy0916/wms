@@ -8,7 +8,7 @@ from datetime import date, timedelta
 from fastapi import APIRouter
 from sqlalchemy import text
 
-from core.database import engine
+from core.database import read_engine
 from core.response import ok
 from core.stock import parse_int, row_dict
 
@@ -32,7 +32,7 @@ def overview(warehouseId: str = ""):
         doc_clause = " AND warehouse_id = :warehouseId"
     alert_clause, alert_params = _warehouse_clause(warehouseId, "i.warehouse_id")
     today = date.today().isoformat()
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         goods_count = conn.execute(text("SELECT COUNT(*) FROM goods")).scalar()
         warehouse_count = conn.execute(text("SELECT COUNT(*) FROM warehouse")).scalar()
         inventory = conn.execute(
@@ -86,7 +86,7 @@ def trend(days: int = 7, warehouseId: str = ""):
     today = date.today()
     start = today - timedelta(days=days - 1)
     log_clause, log_params = _warehouse_clause(warehouseId, "warehouse_id")
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = conn.execute(
             text(f"""
                 SELECT DATE(create_time) AS day,
@@ -120,7 +120,7 @@ def trend(days: int = 7, warehouseId: str = ""):
 @router.get("/warehouseStock")
 def warehouse_stock(warehouseId: str = ""):
     where, params = _warehouse_clause(warehouseId, "w.warehouse_id")
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = conn.execute(
             text(f"""
                 SELECT w.warehouse_id AS warehouseId, w.warehouse_name AS warehouseName,
@@ -139,7 +139,7 @@ def warehouse_stock(warehouseId: str = ""):
 @router.get("/categoryStock")
 def category_stock(warehouseId: str = ""):
     where, params = _warehouse_clause(warehouseId, "i.warehouse_id")
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = conn.execute(
             text(f"""
                 SELECT c.category_id AS categoryId, c.category_name AS categoryName,

@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 from uvicorn.config import LOGGING_CONFIG as UVICORN_LOGGING_CONFIG
 
 from core.config import settings
-from core.database import db_file, engine
+from core.database import db_file, engine, read_engine
 from core.deps import get_login_user
 from core.exceptions import ApiError, AuthError, ForbiddenError
 from core.init_db import init_database
@@ -75,8 +75,9 @@ async def lifespan(_: FastAPI):
     print(f"访问地址：{_CYAN}http://localhost:{PORT}{_RESET}")
     print(f"{_GRAY}{'=' * 46}{_RESET}")
     yield
-    # 关闭：释放数据库连接池
+    # 关闭：释放读/写数据库连接池
     engine.dispose()
+    read_engine.dispose()
 
 
 app = FastAPI(

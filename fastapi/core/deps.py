@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from core.config import settings
-from core.database import SessionLocal
+from core.database import ReadSessionLocal, SessionLocal
 from core.exceptions import AuthError, ForbiddenError
 from models.user import ROLE_ADMIN, SysUser
 from schemas.vo import LoginUser
@@ -47,7 +47,8 @@ def get_login_user(request: Request) -> LoginUser:
     if user.userId is None:
         raise AuthError("令牌缺少用户标识")
     # 回查用户表：账号被停用/删除后，已签发的 token 立即失效；角色以数据库实时值为准
-    with SessionLocal() as db:
+    # 纯查询走只读会话（延迟事务，不占 SQLite 写锁）
+    with ReadSessionLocal() as db:
         row = db.execute(
             select(SysUser.role, SysUser.status).where(SysUser.user_id == user.userId)
         ).first()

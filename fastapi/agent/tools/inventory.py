@@ -13,7 +13,7 @@ from langchain_core.tools import tool  # @tool装饰器: 把普通函数注册�
 from sqlalchemy import or_, select  # or_ 拼接多条件的"或"关系 / select 构建查询语句
 
 # 项目内: 数据库会话与相关业务实体
-from core.database import SessionLocal  # session工厂: 工具内自建会话查询, with结束会自动关闭
+from core.database import ReadSessionLocal  # session工厂: 工具内自建会话查询, with结束会自动关闭
 from models.wms import Area, Goods, GoodsCategory, Inventory, InventoryLog, Location, Warehouse
 
 
@@ -52,7 +52,7 @@ def search_goods(keyword: str) -> str:
         keyword: 搜索关键词, 可模糊匹配商品名称、商品编码或分类名称
     """
     kw = keyword.strip()  # 去除首尾空白, 避免" 充电器 "这类带空格的输入匹配失败
-    with SessionLocal() as db:  # 自建会话: with代码块结束后自动close, 连接归还连接池
+    with ReadSessionLocal() as db:  # 自建会话: with代码块结束后自动close, 连接归还连接池
         rows = db.execute(  # 执行查询, 每行结果是 (Goods, GoodsCategory)元组
             select(Goods, GoodsCategory)  # 同时取商品与其所属分类的两张表的字段
             .join(GoodsCategory, Goods.category_id == GoodsCategory.category_id)  # 关联分类表: 为了拿名称分类
@@ -91,7 +91,7 @@ def query_inventory(goods_name: str = "", warehouse_name: str = "", batch_no: st
         warehouse_name: 仓库名称关键词(模糊匹配)，留空不过滤
         batch_no: 批次号关键词(模糊匹配)，留空不过滤
     """
-    with SessionLocal() as db:  # 自建会话
+    with ReadSessionLocal() as db:  # 自建会话
         stmt = (  # 构建"库存+商品+仓库+库位"四表关联查询
             select(Inventory, Goods, Warehouse, Location)  # 一次取回库存行及三个维度的名称/编码
             .join(Goods, Inventory.goods_id == Goods.goods_id)  # 商品维: 库存表只有ID，join拿商品名称
@@ -152,7 +152,7 @@ def query_inventory_log(goods_name: str = "", biz_no: str = "", days: int = 30) 
         days = max(1, min(int(days), 365))
     except (TypeError, ValueError, OverflowError):
         days = 30
-    with SessionLocal() as db: # 自建会话
+    with ReadSessionLocal() as db: # 自建会话
         stmt = (
             select(InventoryLog, Goods, Warehouse)
             .join(Goods, InventoryLog.goods_id == Goods.goods_id)
@@ -196,7 +196,7 @@ def query_warehouse_structure() -> str:
     """
     查询仓库-库区-库位层级结构。返回每个仓库的库区数量、库位数量、各库区名称及编码示例，用于回答"系统里有哪些仓库"、"仓库结构如何"等问题
     """
-    with SessionLocal() as db: # 一个工具调用公用一个会话
+    with ReadSessionLocal() as db: # 一个工具调用公用一个会话
         warehouse = db.execute( # 查全部仓库, 按仓库ID升序
             select(Warehouse).order_by(Warehouse.warehouse_id)
         ).scalars().all() # .scalars(): 结果只有Warehouse一列, 直接去实体对象而非元组

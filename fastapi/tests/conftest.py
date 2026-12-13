@@ -21,7 +21,7 @@ import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
-from core.database import engine  # noqa: E402
+from core.database import engine, read_engine  # noqa: E402
 from core.init_db import init_database  # noqa: E402
 from main import app  # noqa: E402
 
@@ -32,6 +32,7 @@ def _remove_test_db() -> None:
     Windows 下连接关闭后文件句柄可能短暂残留，先 dispose + GC，再带重试删除。
     """
     engine.dispose()
+    read_engine.dispose()
     gc.collect()
     for _ in range(25):
         try:

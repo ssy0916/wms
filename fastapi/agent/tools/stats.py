@@ -14,7 +14,7 @@ from langchain_core.tools import tool               # @tool 装饰器: 把普通
 from sqlalchemy import case, func, select           # select 构建查询 / case 条件聚合(入库出库拆分) / func 聚合(SUM/COUNT/DATE/COALESCE)
 
 # 项目内: 数据库会话工厂 / WMS 库存域/单据域表模型
-from core.database import SessionLocal              # Session 工厂: 工具内自建会话查库，with 结束自动关闭
+from core.database import ReadSessionLocal              # Session 工厂: 工具内自建会话查库，with 结束自动关闭
 from models.wms import (                            # 四个统计工具涉及表的 ORM 映射
     Area, Goods, GoodsCategory, Inventory, InventoryLog, Location, Warehouse,
     StockAdjust, StockCheck, StockFreeze, StockIn, StockMove, StockOut,
@@ -46,7 +46,7 @@ def stats_in_out_trend(days: int = 30) -> str:
     """
     days = max(1, min(days, 90))  # 边界钳制: 至少 1 天、至多 90 天，防 LLM 传值过大导致返回文本过长
     since = datetime.now() - timedelta(days=days)  # 时间下界: 只统计近 N 天内的流水
-    with SessionLocal() as db:  # 自建会话: with 代码块结束自动 close，连接归还连接池
+    with ReadSessionLocal() as db:  # 自建会话: with 代码块结束自动 close，连接归还连接池
         day = func.date(InventoryLog.create_time)  # 按操作时间取日期(datetime -> date)，作为逐日分组键
         in_qty = func.sum(case((InventoryLog.biz_type == 1, InventoryLog.change_qty), else_=0))  # 入库量: 入库流水 biz_type==1 为正，直接求和
         out_qty = func.sum(case((InventoryLog.biz_type == 2, func.abs(InventoryLog.change_qty)), else_=0))  # 出库量: 出库流水 biz_type==2 为负，取绝对值后求和
@@ -80,7 +80,7 @@ def stats_in_out_trend(days: int = 30) -> str:
 @tool  # 注册为 LangChain 工具
 def stats_warehouse_stock() -> str:
     """统计各仓库存分布。返回每个仓库的库存总量、冻结合计、可用量、库位数、动用库位数与库位动用率，用于分析各仓缺货与空间利用情况。用户问"库存分布在哪些仓库/哪个仓库货最多/仓库利用率"时调用。"""
-    with SessionLocal() as db:  # 一个工具调用共用一个会话(三套查询不再重复开关会话)
+    with ReadSessionLocal() as db:  # 一个工具调用共用一个会话(三套查询不再重复开关会话)
         warehouses = db.execute(  # 查询1: 全部仓库(按ID排序保证口径完整)
             select(Warehouse).order_by(Warehouse.warehouse_id)
         ).scalars().all()  # .scalars(): 结果只有 Warehouse 一列，直接取 ORM 对象而非元组
@@ -141,7 +141,7 @@ def stats_order_status(order_type: str) -> str:
     if status_col is None:  # 该表无状态列时无法分组统计，给出说明而非抛异常
         return f"{type_name}在当前表结构中没有状态字段，无法统计状态分布。"
 
-    with SessionLocal() as db:  # 自建会话
+    with ReadSessionLocal() as db:  # 自建会话
         rows = db.execute(  # 按状态分组计数，每行是 (状态码，单数)
             select(status_col, func.count()).group_by(status_col).order_by(status_col)  # 按状态码升序，与流程顺序一致
         ).all()
@@ -161,7 +161,7 @@ def stats_order_status(order_type: str) -> str:
 @tool  # 注册为 LangChain 工具
 def stats_inventory_structure() -> str:
     """统计库存结构分布。按商品分类汇总当前库存总量并计算占比，用于分析库存集中在哪些品类、结构是否均衡。用户问"库存结构/哪类商品库存最多/各分类库存占比"时调用。"""
-    with SessionLocal() as db:  # 自建会话
+    with ReadSessionLocal() as db:  # 自建会话
         stock_qty = func.coalesce(func.sum(Inventory.qty), 0)  # 分类库存量合计(无库存记录的分类兜底为 0)
         rows = db.execute(  # 执行聚合查询，每行结果是 (GoodsCategory, 分类库存量)
             select(GoodsCategory, stock_qty)

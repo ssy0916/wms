@@ -8,7 +8,7 @@ from fastapi.responses import StreamingResponse
 from openpyxl import Workbook, load_workbook
 from sqlalchemy import bindparam, text
 
-from core.database import engine
+from core.database import engine, read_engine
 from core.response import fail, ok, table
 
 router = APIRouter(prefix="/wms/supplier", tags=["供应商管理"])
@@ -59,7 +59,7 @@ def select_supplier_list(
     where, params = _build_where(supplierCode, supplierName, status)
     offset = max(pageNum - 1, 0) * max(pageSize, 1)
     params.update({"offset": offset, "limit": max(pageSize, 1)})
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         total = conn.execute(text(f"SELECT COUNT(*) FROM supplier WHERE {where}"), params).scalar()
         rows = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} FROM supplier WHERE {where} ORDER BY supplier_id DESC LIMIT :offset, :limit"),
@@ -71,7 +71,7 @@ def select_supplier_list(
 @router.get("/selectSupplierListAll")
 def select_supplier_list_all(supplierCode: str = "", supplierName: str = "", status: str = ""):
     where, params = _build_where(supplierCode, supplierName, status)
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} FROM supplier WHERE {where} ORDER BY supplier_id DESC"), params
         ).fetchall()
@@ -80,7 +80,7 @@ def select_supplier_list_all(supplierCode: str = "", supplierName: str = "", sta
 
 @router.get("/selectSupplierBySupplierId/{supplier_id}")
 def select_supplier_by_id(supplier_id: int):
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         row = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} FROM supplier WHERE supplier_id = :id"), {"id": supplier_id}
         ).fetchone()
@@ -234,7 +234,7 @@ def export_supplier(
     status: str = "",
 ):
     where, params = _build_where(supplierCode, supplierName, status)
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} FROM supplier WHERE {where} ORDER BY supplier_id DESC"), params
         ).fetchall()

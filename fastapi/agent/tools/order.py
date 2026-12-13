@@ -13,7 +13,7 @@ from sqlalchemy import and_, func, or_, select  # and_/or_ 组合条件 / select
 from sqlalchemy.orm import aliased
 
 # 项目内：数据库会话与相关业务实体
-from core.database import SessionLocal  # session工厂：工具内自建会话查询，with结束后会自动关闭
+from core.database import ReadSessionLocal, SessionLocal  # session工厂：工具内自建会话查询，with结束后会自动关闭
 from models.wms import (  # 单据域 13 张表 + 库存域 4 张表的 ORM 映射
     Area, Customer, Goods, Inventory, Location, StockAdjust, StockCheck, StockCheckItem,
     StockFreeze, StockIn, StockInItem, StockMove, StockOut, StockOutItem, Supplier, Warehouse,
@@ -221,7 +221,7 @@ def query_stock_in(status: int = -1, keyword: str = "", days: int = 30) -> str:
         days: 查询最近多少天创建的入库单，默认 30，0=不限时间
     """
     days = _safe_days(days)  # 边界钳制，避免 timedelta 溢出
-    with SessionLocal() as db: # 自建会话
+    with ReadSessionLocal() as db: # 自建会话
         stmt = (
             select(StockIn, Warehouse, Supplier, Customer)
             .outerjoin(Warehouse, StockIn.warehouse_id == Warehouse.warehouse_id)
@@ -276,7 +276,7 @@ def query_stock_out(status: int = -1, keyword: str = "", days: int = 30) -> str:
         days: 查询最近多少天创建的出库单，默认 30，0=不限时间
     """
     days = _safe_days(days)  # 边界钳制，避免 timedelta 溢出
-    with SessionLocal() as db: # 自建会话
+    with ReadSessionLocal() as db: # 自建会话
         stmt = (
             select(StockOut, Warehouse, Customer)
             .outerjoin(Warehouse, StockOut.warehouse_id == Warehouse.warehouse_id)
@@ -331,7 +331,7 @@ def query_other_orders(order_type: str = "all", days: int = 30) -> str:
     since = datetime.now() - timedelta(days=days) if days > 0 else None # 时间下限(None=不限)
     result: dict = {} # 按类型分节汇总
 
-    with SessionLocal() as db: # 自建会话
+    with ReadSessionLocal() as db: # 自建会话
         if t in ("move", "all"): # ---- 移库单(YK)----
             from_loc = aliased(Location) # 源库位
             to_loc = aliased(Location)   # 目标库位
@@ -447,7 +447,7 @@ def get_order_detail(order_no: str) -> str:
         order_no: 完整单据编号(如 RK202610290001)
     """
     no = order_no.strip().upper()  # 去空白 + 统一大写，兼容 LLM 传小写单号
-    with SessionLocal() as db:  # 一个会话内完成主表+明细两次查询
+    with ReadSessionLocal() as db:  # 一个会话内完成主表+明细两次查询
         if no.startswith("RK"):  # ---- 入库单：主表 + 上架明细 ----
             row = db.execute(  # 按单号查主表，每行是（入库单，仓库，供应商OrNone，客户OrNone）四元组
                 select(StockIn, Warehouse, Supplier, Customer)  # 一次取回入库单及仓库/往来对象名称

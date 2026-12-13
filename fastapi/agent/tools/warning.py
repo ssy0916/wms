@@ -14,14 +14,14 @@ from langchain_core.tools import tool               # @tool 装饰器: 把普通
 from sqlalchemy import and_, func, select           # select 构建查询 / and_ 组合条件 / func 聚合(SUM/COALESCE)
 
 # 项目内: 数据库会话工厂 / WMS 库存域表单据域表模型
-from core.database import SessionLocal              # Session 工厂: 工具内自建会话查库, with 结束自动关闭, 连接归还连接池
+from core.database import ReadSessionLocal              # Session 工厂: 工具内自建会话查库, with 结束自动关闭, 连接归还连接池
 from models.wms import Goods, Inventory, StockIn, StockInItem, Supplier  # 商品/库存/入库单/入库单明细/供应商
 
 
 @tool  # 注册为 LangChain 工具: LLM 依据中文 docstring 判断何时调用本工具
 def query_low_stock() -> str:
     """查询低库存预警。按商品汇总全部仓库的在库数量，与商品安全库存下限比较，列出低于安全线的商品。"""
-    with SessionLocal() as db:  # 自建会话: with 代码块结束自动 close，连接归还连接池
+    with ReadSessionLocal() as db:  # 自建会话: with 代码块结束自动 close，连接归还连接池
         total_qty = func.coalesce(func.sum(Inventory.qty), 0)              # 按商品汇总全仓库在库量
         total_frozen = func.coalesce(func.sum(Inventory.frozen_qty), 0)    # 按商品汇总冻结量
         rows = db.execute(  # 执行聚合查询，每行结果是 (Goods, 在库合计, 冻结合计) 三元组
@@ -54,7 +54,7 @@ def query_low_stock() -> str:
 @tool  # 注册为 LangChain 工具 新'
 def generate_replenishment_advice() -> str:
     """生成低库存商品补货建议。综合低库存商品与历史采购供应商给出建议：建议补货量按"补到目标库存"计算——设了库存上限的商品补到上限，未设上限的补到 2 倍安全下限；推荐供应商取该商品最近一次未取消采购入库单的供应商。"""
-    with SessionLocal() as db:  # 一个工具调用共用一个会话(返商品查供应商不必重开会话)
+    with ReadSessionLocal() as db:  # 一个工具调用共用一个会话(返商品查供应商不必重开会话)
         total_qty = func.coalesce(func.sum(Inventory.qty), 0)  # 按商品汇总在库量(与低库存预警口径)
         low_rows = db.execute(  # 先查出低库存商品(聚合逻辑与 query_low_stock 一致)
             select(Goods, total_qty)  # 一次取回商品与其全仓库存汇总

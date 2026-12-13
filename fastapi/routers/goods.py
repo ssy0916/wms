@@ -9,7 +9,7 @@ from fastapi.responses import StreamingResponse
 from openpyxl import Workbook, load_workbook
 from sqlalchemy import bindparam, text
 
-from core.database import engine
+from core.database import engine, read_engine
 from core.response import fail, ok, table
 
 router = APIRouter(prefix="/wms/goods", tags=["商品管理"])
@@ -220,7 +220,7 @@ def select_goods_list(
     categoryId: str = "",
 ):
     offset = max(pageNum - 1, 0) * max(pageSize, 1)
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         category_ids = _expand_category_ids(conn, categoryId)
         where, params = _build_where(goodsCode, goodsName, category_ids)
         params.update({"offset": offset, "limit": max(pageSize, 1)})
@@ -237,7 +237,7 @@ def select_goods_list(
 
 @router.get("/selectGoodsListAll")
 def select_goods_list_all(goodsCode: str = "", goodsName: str = "", categoryId: str = ""):
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         category_ids = _expand_category_ids(conn, categoryId)
         where, params = _build_where(goodsCode, goodsName, category_ids)
         rows = conn.execute(
@@ -249,7 +249,7 @@ def select_goods_list_all(goodsCode: str = "", goodsName: str = "", categoryId: 
 
 @router.get("/selectGoodsByGoodsId/{goods_id}")
 def select_goods_by_id(goods_id: int):
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         row = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} {FROM_GOODS} WHERE g.goods_id = :id"),
             {"id": goods_id},
@@ -409,7 +409,7 @@ async def import_data(file: UploadFile = File(...)):
 
 @router.get("/export")
 def export_goods(goodsCode: str = "", goodsName: str = "", categoryId: str = ""):
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         category_ids = _expand_category_ids(conn, categoryId)
         where, params = _build_where(goodsCode, goodsName, category_ids)
         rows = conn.execute(

@@ -8,7 +8,7 @@ from fastapi import APIRouter, Body, Request
 from sqlalchemy import bindparam, text
 
 from core.audit import log_document_operation
-from core.database import engine
+from core.database import engine, read_engine
 from core.deps import LoginUserDep
 from core.exceptions import ApiError
 from core.idempotency import pick_request_id, pick_version, run_idempotent
@@ -179,7 +179,7 @@ def select_stock_out_list(
     where, params = _build_where(stockOutNo, outType, status, warehouseId, beginTime, endTime, customerName)
     offset, limit = page_params(pageNum, pageSize)
     params.update({"offset": offset, "limit": limit})
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         total = conn.execute(text(f"SELECT COUNT(*) {FROM_SQL} WHERE {where}"), params).scalar()
         rows = conn.execute(
             text(f"""SELECT {SELECT_COLUMNS} {FROM_SQL} WHERE {where}
@@ -196,7 +196,7 @@ def select_stock_out_list(
 
 @router.get("/selectStockOutByStockOutId/{stock_out_id}")
 def select_stock_out_by_id(stock_out_id: int):
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         master = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} {FROM_SQL} WHERE so.stock_out_id = :id"),
             {"id": stock_out_id},

@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Body
 from sqlalchemy import bindparam, text
 
-from core.database import engine
+from core.database import engine, read_engine
 from core.response import fail, ok
 
 router = APIRouter(prefix="/system/menu", tags=["菜单管理"])
@@ -38,7 +38,7 @@ def select_menu_list(menuName: str = ""):
     if menuName and menuName.strip():
         where += " AND menu_name LIKE :menuName"
         params["menuName"] = f"%{menuName.strip()}%"
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} FROM menu WHERE {where} ORDER BY parent_id ASC, menu_sort ASC, menu_id ASC"),
             params,
@@ -48,7 +48,7 @@ def select_menu_list(menuName: str = ""):
 
 @router.get("/selectMenuByMenuId/{menu_id}")
 def select_menu_by_id(menu_id: int):
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         row = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} FROM menu WHERE menu_id = :id"), {"id": menu_id}
         ).fetchone()
@@ -57,7 +57,7 @@ def select_menu_by_id(menu_id: int):
 
 @router.get("/selectParentMenuList")
 def select_parent_menu_list():
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} FROM menu WHERE menu_type = 'M' ORDER BY menu_sort ASC, menu_id ASC")
         ).fetchall()

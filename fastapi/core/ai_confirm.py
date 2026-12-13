@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from sqlalchemy import text
 
-from core.database import SessionLocal
+from core.database import ReadSessionLocal
 from core.idempotency import request_hash
 
 
@@ -33,7 +33,7 @@ def validate_confirm_tokens(user_id, tokens, capability=None) -> bool:
     """校验聊天请求携带的确认令牌是否属于当前用户且未过期/未使用。"""
     if not tokens:
         return False
-    with SessionLocal() as db:
+    with ReadSessionLocal() as db:
         for token in tokens:
             sql = """
                 SELECT COUNT(*) FROM ai_confirmation

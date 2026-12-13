@@ -1,15 +1,17 @@
-"""SQLite 数据库初始化：自动建表（含索引/约束）+ 首次启动写入演示数据。
+"""SQLite 数据库初始化：Alembic 结构迁移 + 首次启动写入演示数据。
 
-- 表结构由 ORM 模型 Base.metadata 统一生成，唯一索引/CHECK 约束在模型 __table_args__ 声明；
+- 表结构由 Alembic 管理：基线 0001 按 ORM 元数据全量建表（含索引/约束），
+  后续结构变更以增量迁移版本演进；老库执行 upgrade head 只登记版本、不动数据；
 - 仅当 sys_user 表为空时写入演示账号与基础数据，后续启动绝不重复插入或覆盖用户数据；
 - 绝不删除/重建已有数据库文件（data/wms.db 可持续使用）。
 """
 
 from datetime import datetime, timedelta
+from threading import Lock
 
 from sqlalchemy import text
 
-from core.database import Base, engine
+from core.database import BASE_DIR, database_url, engine
 # 显式导入全部模型，确保 metadata 注册所有业务表（含无路由直接引用的 menu 表）
 from models import chat as _chat  # noqa: F401
 from models import menu as _menu  # noqa: F401
@@ -21,14 +23,31 @@ _ADMIN_HASH = "$2b$12$.k34Kqs9nsuILLm.8QgceO/g1DkJU8eNeRB/G5MLKlx26elKNUpFK"
 _USER_HASH = "$2b$12$ivSMfMF5Jqe.MSBi.2QYQO7hUy7MKunwaVfQOnvrSjDL5AN/XB3uW"
 
 
+def upgrade_schema() -> None:
+    """Alembic upgrade head：新库全量建表，老库按版本增量升级（幂等）。"""
+    from alembic import command
+    from alembic.config import Config
+
+    cfg = Config(str(BASE_DIR / "alembic.ini"))
+    cfg.set_main_option("script_location", str(BASE_DIR / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", database_url)
+    command.upgrade(cfg, "head")
+
+
+# Alembic 的 op/context 是进程级代理，多线程并发执行迁移会互相覆盖；
+# 初始化在进程内串行化（跨进程由 SQLite 写锁保证），同时避免并发空库时重复播种
+_INIT_LOCK = Lock()
+
+
 def init_database() -> None:
-    """应用启动入口：建表（幂等）+ 空库时播种演示数据。"""
-    Base.metadata.create_all(engine)
-    with engine.connect() as conn:
-        initialized = bool(conn.execute(text("SELECT COUNT(*) FROM sys_user")).scalar())
-    if initialized:
-        return
-    _seed_demo_data()
+    """应用启动入口：结构迁移（幂等）+ 空库时播种演示数据。"""
+    with _INIT_LOCK:
+        upgrade_schema()
+        with engine.connect() as conn:
+            initialized = bool(conn.execute(text("SELECT COUNT(*) FROM sys_user")).scalar())
+        if initialized:
+            return
+        _seed_demo_data()
 
 
 def _bulk(conn, sql: str, rows: list[tuple]) -> None:

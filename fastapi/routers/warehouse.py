@@ -5,7 +5,7 @@ from decimal import Decimal, InvalidOperation
 from fastapi import APIRouter, Body
 from sqlalchemy import bindparam, text
 
-from core.database import engine
+from core.database import engine, read_engine
 from core.response import fail, ok, table
 
 router = APIRouter(prefix="/wms/warehouse", tags=["仓库管理"])
@@ -111,7 +111,7 @@ def select_warehouse_list(
     where, params = _build_where(warehouseCode, warehouseName)
     offset = max(pageNum - 1, 0) * max(pageSize, 1)
     params.update({"offset": offset, "limit": max(pageSize, 1)})
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         total = conn.execute(
             text(f"SELECT COUNT(*) {FROM_WAREHOUSE} WHERE {where}"), params
         ).scalar()
@@ -127,7 +127,7 @@ def select_warehouse_list(
 
 @router.get("/selectWarehouseAll")
 def select_warehouse_all():
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} {FROM_WAREHOUSE} ORDER BY w.warehouse_code ASC")
         ).fetchall()
@@ -139,7 +139,7 @@ def select_warehouse_tree():
     from .area import FROM_AREA, SELECT_COLUMNS as AREA_COLUMNS
     from .location import FROM_LOCATION, SELECT_COLUMNS as LOCATION_COLUMNS
 
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         warehouse_rows = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} {FROM_WAREHOUSE} ORDER BY w.warehouse_code ASC")
         ).fetchall()
@@ -171,7 +171,7 @@ def select_warehouse_tree():
 
 @router.get("/selectWarehouseByWarehouseId/{warehouse_id}")
 def select_warehouse_by_id(warehouse_id: int):
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         row = conn.execute(
             text(f"SELECT {SELECT_COLUMNS} {FROM_WAREHOUSE} WHERE w.warehouse_id = :id"),
             {"id": warehouse_id},

@@ -13,7 +13,7 @@ from agent.material import match_materials, needs_human_confirmation
 from agent.permissions import authorize_tool
 from core.ai_confirm import issue_confirm_token
 from core.audit import log_document_operation
-from core.database import SessionLocal, engine
+from core.database import ReadSessionLocal, SessionLocal, engine, read_engine
 from core.deps import LoginUserDep
 from core.exceptions import ForbiddenError
 from core.idempotency import pick_request_id, run_idempotent
@@ -104,7 +104,7 @@ def recognize(body: RecognizeRequest, login_user: LoginUserDep):
         return fail(400, "请提供 OCR 文本或文件名，当前版本不内含 OCR 引擎")
 
     items = []
-    with SessionLocal() as db:
+    with ReadSessionLocal() as db:  # 纯查询：物料候选匹配不占写锁
         for line in lines:
             candidates = match_materials(db, line)
             items.append({
@@ -147,7 +147,7 @@ def list_aliases(login_user: LoginUserDep, goodsId: int | None = None):
         sql += " WHERE a.goods_id = :goodsId"
         params["goodsId"] = goodsId
     sql += " ORDER BY a.goods_id, a.alias_id"
-    with engine.connect() as conn:
+    with read_engine.connect() as conn:
         rows = conn.execute(text(sql), params).fetchall()
     return ok([dict(row._mapping) for row in rows])
 
