@@ -2,7 +2,7 @@
 
 基于 **Vue 3 + FastAPI + SQLite + LangChain** 的仓储管理系统，内置一个由「调度主管 + 4 位领域专家」组成的多 Agent 智能助手，支持 SSE 流式对话、步骤级时间线展示和代建单据草稿。
 
-数据库使用 **SQLite 单文件库**（`fastapi/data/wms.db`）：无需安装 MySQL、无需启动数据库服务、无需配置账号/密码/IP/端口，首次启动自动建库建表并写入演示数据。
+数据库使用 **SQLite 单文件库**（`fastapi/data/wms.db`）：无需安装数据库服务、无需配置账号/密码/IP/端口，首次启动自动建库建表并写入演示数据。
 
 ## 功能概览
 
@@ -42,7 +42,6 @@ wms/
 │   ├── schemas/          # 请求体 / 登录身份视图对象
 │   ├── alembic/          # Alembic 结构迁移（基线全量建表 + 增量版本，启动自动 upgrade head）
 │   ├── tests/            # pytest 测试（独立 data/wms_test.db，自动建库与清理）
-│   ├── migrate_mysql.py  # 可选工具：MySQL 历史数据迁移到 SQLite
 │   └── agent/            # 多 Agent：llm 单例 / 专家组装 / 注册表 / tools 数据工具
 └── vue/                  # 前端
     └── src/
@@ -163,7 +162,7 @@ main_agent（调度主管，每轮请求动态构建）
 - 入库/出库/调整/移库/盘点底层统一走 `core/stock.py::change_inventory`：
   - 扣减用 `UPDATE ... WHERE qty - frozen_qty + delta >= 0` 条件更新 + `rowcount` 校验，冻结库存不可出库，并发下不会超卖；
   - 增加用 SQLite `INSERT ... ON CONFLICT DO UPDATE`（唯一键 `uk_inv`）原子累加，避免并发首次入库唯一键冲突；
-  - 写事务以 **BEGIN IMMEDIATE** 开始（`core/database.py` 的 `begin` 事件钩子），写操作在 SQLite 内串行执行，替代原 MySQL `SELECT ... FOR UPDATE` 行锁；再配合 `UPDATE ... WHERE status=2 AND version=:v` 条件流转校验行数，重复提交只生效一次；
+  - 写事务以 **BEGIN IMMEDIATE** 开始（`core/database.py` 的 `begin` 事件钩子），写操作在 SQLite 内串行执行（等价于行级锁语义）；再配合 `UPDATE ... WHERE status=2 AND version=:v` 条件流转校验行数，重复提交只生效一次；
   - `busy_timeout=15000` + WAL 模式：写锁竞争时等待锁释放而非立即报错，读写不互斥；纯查询走独立**只读引擎/只读 Session**（延迟 BEGIN + `PRAGMA query_only=ON` 强制只读），读事务不占用写锁，误用于写入会被数据库直接拒绝；
   - 任一条明细失败抛异常让 `engine.begin()` **整体回滚**，库存与流水在同一事务内一致；
   - 数据库层保留 `qty >= 0`、`frozen_qty >= 0`、`frozen_qty <= qty` CHECK 约束与唯一索引（由 ORM 模型 `__table_args__` 声明，建库时自动创建）。
@@ -176,13 +175,12 @@ main_agent（调度主管，每轮请求动态构建）
 ```bash
 cd fastapi
 .venv/Scripts/python.exe -m pip install -r requirements-dev.txt
-PYTHONPATH=. .venv/Scripts/python.exe -m pytest tests -q   # 32 个用例（含 SQLite 并发/锁竞争/会话隔离/读写分离/Alembic 专项）
+PYTHONPATH=. .venv/Scripts/python.exe -m pytest tests -q   # 30 个用例（含 SQLite 并发/锁竞争/会话隔离/读写分离/Alembic 专项）
 PYTHONPATH=. .venv/Scripts/python.exe -m pytest tests -q --cov=. --cov-report=term-missing --cov-fail-under=35
 ruff check fastapi
 ```
 
 启用本地 hooks：`bash .githooks/install-hooks.sh`。固定 SHA 验收：`python scripts/check_ci_green.py --target-sha <完整40位SHA> --json`。
-详细差距分析、接口变更与验收标准见 `docs/WMS_ENHANCEMENT_REPORT.md`。
 
 ## 数据库结构升级（Alembic）
 
@@ -199,18 +197,6 @@ alembic revision --autogenerate -m "变更说明"
 alembic current   # 当前库结构版本
 alembic check     # 检查 ORM 模型与库结构是否有差异
 ```
-
-## MySQL 历史数据迁移（可选）
-
-如果迁移前已有 MySQL 业务数据，可用一次性工具导入（应用运行不依赖 MySQL 驱动）：
-
-```bash
-cd fastapi
-pip install pymysql   # 仅迁移工具需要
-python migrate_mysql.py --host 127.0.0.1 --port 3306 --user root --password 你的密码 --database wms
-```
-
-工具保留原表主键 ID，单事务导入并逐表校验行数；目标库已有数据时拒绝覆盖（确认重建可加 `--overwrite`）。
 
 ## 数据库备份
 

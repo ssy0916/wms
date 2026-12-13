@@ -2,11 +2,11 @@
 
 无需安装/启动数据库服务，无需账号密码；首次启动自动创建 data 目录与数据库文件。
 
-并发可靠性设计（替代原 MySQL 行锁方案，业务不变量不变）：
+并发可靠性设计：
 - WAL 模式 + busy_timeout：读写不互斥，写锁竞争时等待而非立即报错；
 - 写引擎 engine：所有事务以 BEGIN IMMEDIATE 开始，写事务在 SQLite 内串行执行，
   配合「条件 UPDATE + rowcount 校验」「version/status 条件流转」，
-  保留原 MySQL「行锁 + 条件更新」的防超卖/防重复执行语义；
+  保证防超卖/防重复执行的库存业务不变量；
 - 只读引擎 read_engine：纯查询连接，事务用延迟 BEGIN（不占写锁），
   并用 PRAGMA query_only=ON 在驱动层强制只读——列表/查询接口走它，
   读请求再多也不会阻塞写事务；误用于写入会立即报错，防止误标读写路径；
@@ -23,8 +23,8 @@ from core.config import settings
 # fastapi/ 目录（本文件上一级），数据库文件固定放 data/ 下，与启动工作目录无关
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-# 时间默认值：datetime('now','localtime') 与 MySQL NOW() 同为本地时间
-# （SQLite CURRENT_TIMESTAMP 是 UTC，直接沿用 func.now() 会导致本地时间偏差）
+# 时间默认值：datetime('now','localtime') 返回本地时间
+# （SQLite CURRENT_TIMESTAMP 是 UTC，使用 func.now() 会产生时区偏差）
 LOCAL_NOW = text("(datetime('now', 'localtime'))")
 
 
@@ -88,8 +88,8 @@ def _set_readonly_pragma(dbapi_conn, _):
 def _begin_immediate(conn):
     """写事务一律 BEGIN IMMEDIATE：进事务即持写锁，写事务串行化。
 
-    等价替代原 MySQL SELECT ... FOR UPDATE：单据「读取-校验-更新」之间不会有
-    其他写事务插队，同时消除快照升级冲突（SQLITE_BUSY_SNAPSHOT）。
+    保证单据「读取-校验-更新」之间不会有其他写事务插队（等价于行级锁语义），
+    同时消除快照升级冲突（SQLITE_BUSY_SNAPSHOT）。
     注意：调用方不得在事务内再手工发 BEGIN（SQLAlchemy 已统一管理事务边界）。
     """
     conn.exec_driver_sql("BEGIN IMMEDIATE")

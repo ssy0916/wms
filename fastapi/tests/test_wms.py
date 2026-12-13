@@ -79,7 +79,7 @@ def test_stock_in_then_out_updates_qty_and_single_log(client, admin_headers):
         client, admin_headers, "in",
         [{"goodsId": 4, "qty": 30, "locationId": 2, "batchNo": "B20261102"}],
     )
-    in_logs_before = log_count(in_no)  # fast.sql 演示流水可能占用同日期单号，用增量断言
+    in_logs_before = log_count(in_no)  # 演示流水可能占用同日期单号，用增量断言
     resp = execute_document(client, admin_headers, "in", in_id)
     assert resp.json()["code"] == 200, resp.text
     after_in = inventory_row(1, 2, 4, "B20261102")

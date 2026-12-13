@@ -140,7 +140,7 @@ def change_inventory(conn, warehouse_id, location_id, goods_id, batch_no,
 
     可靠性保证：
     - 调用方事务由 core/database.py 统一以 BEGIN IMMEDIATE 开始，写事务串行化，
-      替代原 MySQL SELECT ... FOR UPDATE 行锁；
+      保证「读取-校验-更新」之间不会被其他写事务插队（等价于行级锁语义）；
     - 扣减使用「条件 UPDATE + rowcount 校验」：可用量 = qty - frozen_qty，
       条件在数据库内原子判定，并发扣减不会超卖，冻结库存不会被出库；
     - 增加使用 SQLite INSERT ... ON CONFLICT DO UPDATE 原子累加（唯一键 uk_inv），

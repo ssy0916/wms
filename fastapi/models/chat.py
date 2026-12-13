@@ -10,7 +10,7 @@ from sqlalchemy import JSON, BigInteger, DateTime, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 
-# 项目内: ORM 声明基类与本地时间默认值(替代 MySQL NOW() / ON UPDATE CURRENT_TIMESTAMP)
+# 项目内: ORM 声明基类与本地时间默认值(LOCAL_NOW 库端默认 + onupdate 维护更新时间)
 from core.database import LOCAL_NOW, Base
 
 

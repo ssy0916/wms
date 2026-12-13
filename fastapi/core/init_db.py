@@ -18,7 +18,7 @@ from models import menu as _menu  # noqa: F401
 from models import user as _user  # noqa: F401
 from models import wms as _wms    # noqa: F401
 
-# 演示账号 bcrypt 哈希（admin/admin123、user/user123），与原 fast.sql 一致
+# 演示账号 bcrypt 哈希（admin/admin123、user/user123）
 _ADMIN_HASH = "$2b$12$.k34Kqs9nsuILLm.8QgceO/g1DkJU8eNeRB/G5MLKlx26elKNUpFK"
 _USER_HASH = "$2b$12$ivSMfMF5Jqe.MSBi.2QYQO7hUy7MKunwaVfQOnvrSjDL5AN/XB3uW"
 
@@ -210,7 +210,7 @@ def _seed_inventory(conn) -> None:
         (20, 1, 1, 20, "", 3, 0, "2026-10-30 10:00:00", "2026-12-08 18:00:00"),
         (21, 1, 2, 21, "", 18, 0, "2026-10-30 10:00:00", "2026-12-08 18:05:00"),
     ])
-    # 演示流水：近 30 天每日入库 + 出库（与原 fast.sql 递归生成逻辑一致），供趋势图使用
+    # 演示流水：近 30 天每日入库 + 出库（隔日交替、数量按序号伪随机），供趋势图使用
     logs = []
     today = datetime.now().date()
     for n in range(60):

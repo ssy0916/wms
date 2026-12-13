@@ -1,7 +1,7 @@
 # WMS 容器化部署：FastAPI 后端（SQLite）+ Vue/Nginx 前端
 # 启动：docker compose up -d --build
 # 说明：数据库为 SQLite 单文件（容器内 /app/data/wms.db），首启自动建表并写入演示数据，
-#       通过 wms-data 卷持久化；无需 MySQL 服务与账号密码。
+#       通过 wms-data 卷持久化；无需外部数据库服务与账号密码。
 services:
   backend:
     build: ./fastapi
