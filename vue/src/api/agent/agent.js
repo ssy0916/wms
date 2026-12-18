@@ -1,3 +1,22 @@
+/**
+ * Agent 前端 API 层：普通会话接口使用 Axios，SSE 聊天使用原生 fetch。
+ *
+ * 为什么聊天不能使用项目默认 Axios 封装：
+ * 本页面需要响应尚未结束就持续读取 step/token 事件。Axios 在浏览器中的常规请求更适合
+ * 一次性响应，而 fetch 的 response.body.getReader() 能读取 ReadableStream 数据块。
+ * 因此这里手动携带与 Axios 拦截器一致的 Bearer Token，并直接请求 /agent/chat。
+ *
+ * SSE 与网络数据块的区别：
+ * TCP/代理/浏览器给出的是任意大小的字节块，一个数据块可能只包含半帧，也可能包含多帧；
+ * 中文 UTF-8 字符还可能跨块。代码用 TextDecoder(stream:true) 增量解码，再用 buffer 按空行
+ * 分帧，不能假设一次 reader.read() 就正好对应一条 SSE 消息。
+ *
+ * 前后端事件契约：
+ * 后端 event: step/token/done/error，data 为 JSON；这里解析后调用对应回调。
+ * step 交给 Vue 按 seq 更新时间线，token 追加正文，done 汇总统计，error 恢复输入状态。
+ * AbortSignal 用于用户点击“停止生成”，主动取消与服务端业务异常需要区别处理。
+ */
+
 import request from '@/utils/request'
 import { getToken } from '@/utils/auth'
 
@@ -64,6 +83,17 @@ export function deleteSession(sessionId) {
  * @param {Function} options.onDone 结束回调(收到 {duration, agents, toolCalls})
  * @param {Function} options.onError 错误回调(收到中文错误信息)
  * @param {AbortSignal} options.signal 中止信号(停止生成时传入)
+ *
+ * 实现步骤：
+ * 1. 手动设置 Authorization，因为本次请求绕过了 Axios 拦截器；
+ * 2. fetch 只代表响应头已经到达，不代表 Agent 已执行完成；
+ * 3. 通过 ReadableStreamDefaultReader 持续读取字节块；
+ * 4. TextDecoder 的 stream:true 保留跨块 UTF-8 字节状态，避免中文乱码；
+ * 5. buffer 按“空行”切出完整 SSE 帧，不完整残包留到下一次 read；
+ * 6. handleFrame 再把 event/data 分发给 Vue 回调。
+ *
+ * 停止生成：signal 触发 fetch/reader 中止，主动 abort 静默返回；HTTP 非 2xx、连接失败和
+ * 后端 error 帧则走 onError。当前未实现断线自动重连和 Last-Event-ID 续传。
  */
 export async function chatStream({ sessionId, message, onStep, onToken, onDone, onError, signal }) {
   let response
@@ -106,7 +136,10 @@ export async function chatStream({ sessionId, message, onStep, onToken, onDone, 
   }
 }
 
-//解析单个 SSE 帧并按事件类型分发
+// 解析单个完整 SSE 帧并按事件类型分发。
+// 注意：本函数收到的是 chatStream 已从 buffer 切出的完整帧，不处理 TCP 拆包/粘包；
+// 多行 data 会在这里合并（当前后端发送单行 JSON data）；未知事件和坏 JSON 被忽略，
+// 避免单个异常帧中断后续流。
 function handleFrame(frame, { onStep, onToken, onDone, onError }) {
   let event = 'message' //未标注 event 行时 SSE 默认类型
   let data = ''

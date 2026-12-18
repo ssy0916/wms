@@ -1,4 +1,21 @@
 <template>
+  <!--
+    仓储多 Agent 聊天页：把“对话内容”和“Agent 执行过程”作为两类并行信息展示。
+
+    页面结构：左侧会话列表 + 右侧聊天区；聊天区又包括专家徽章、当前运行状态、
+    消息/步骤时间线、Markdown 正文与输入区。步骤时间线不是模拟动画，所有 step 都来自后端 SSE。
+
+    关键交互：
+    1. 发送时先插入 user 和空 assistant 气泡，提供即时反馈；
+    2. onStep 按 seq 新增或覆盖步骤，实现 running -> done/error；
+    3. onToken 只追加主管最终回答，不直接展示专家内部文本；
+    4. onDone 保存耗时、专家和工具调用统计，折叠时间线并刷新会话列表；
+    5. 停止生成通过 AbortController 断开流，后端随后取消后台 Agent Task；
+    6. 打开历史会话只读取数据库中的消息和 steps，不重新执行 Agent 或工具。
+
+    Context Engineering 对应关系：后端主管使用会话历史，专家只接收分派 query；
+    本页面负责呈现最终结果和可观测性事件，不自行拼接或篡改模型上下文。
+  -->
   <!-- 仓储多Agent 聊天页: 左会话栏 + 右聊天主区, 整体撑满可视高度(顶栏60+面包屑38+AppMain内边距) -->
   <div class="flex gap-4 h-[calc(100vh-118px)]">
 
@@ -277,7 +294,9 @@ const removeSession = async (s) => {
   }
 }
 
-// ==================== 发送消息 ====================
+// ==================== 发送消息：乐观插入气泡 + 消费 SSE 回调 ====================
+// 这里不使用响应式 SSE 对象，而是把事件写入 aiMsg；Vue 会追踪其 content/steps/stat 的变化。
+// 由于 sending 期间禁止切换会话，本函数捕获的 aiMsg 始终对应当前页面最后一条回答。
 const sendMessage = async (text) => {
   if (sending.value) return
   const content = (typeof text === 'string' ? text : inputText.value).trim()

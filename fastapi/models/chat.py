@@ -1,5 +1,22 @@
 """
-仓储多 Agent聊天记录 ORM 模型(对应 chat_session / chat_message 两张表)
+聊天会话与消息 ORM：为 Agent 提供应用层会话持久化和步骤时间线回放。
+
+==================== 为什么需要两张表 ====================
+chat_session 保存“谁的哪个会话”：user_id 是所有会话查询和越权判断的核心字段；
+chat_message 保存“会话里发生了什么”：用户消息、主管最终回答以及执行步骤 JSON。
+message_id 自增用于稳定排序，session_id 索引用于快速读取某个会话的历史。
+
+==================== 会话记忆的实际实现 ====================
+POST /agent/chat 在调用模型前读取当前会话的 user/assistant 消息，转换成 LangChain messages。
+这是数据库支持的多轮历史，不是 LangGraph checkpointer，也不是 RAG/长期语义记忆。
+当前会读取全部历史，后续可增加 Token 预算、滚动摘要和关键事实抽取。
+
+==================== 时间线为什么落库 ====================
+steps 保存 assistant 消息对应的 plan/dispatch/tool/summary 最终状态。历史回放不必重新
+调用模型，也不会重新执行工具，只读取当时保存的可观测性数据。
+内容和步骤只在主管正常完成后保存；运行中的临时状态主要由 SSE 推送给前端。
+
+注意：session_id 是前端生成的字符串标识，当前格式为 sess-时间戳-随机串，并非严格 UUID。
 """
 
 from datetime import datetime  # 标准库:日期时间类型注解
@@ -15,7 +32,7 @@ from core.database import LOCAL_NOW, Base
 
 
 class ChatSession(Base):
-    """仓储多 Agent会话(一个用户可开多个会话, 主键为前端生成的 UUID)"""
+    """仓储多 Agent 会话（一个用户可开多个会话，主键为前端生成的字符串标识）。"""
     __tablename__ = "chat_session"
     __table_args__ = (
         Index("idx_chat_session_user", "user_id"),

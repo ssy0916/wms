@@ -39,8 +39,11 @@ class LoginRequest(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    """
-    仓储多Agent聊天请求体
+    """POST /agent/chat 的请求体。
+
+    sessionId 由前端生成，但会话归属由后端 user_id 校验；message 有长度上限，防止异常大输入。
+    confirmations 是已经由识别/预览接口签发的人工确认令牌列表，不能由模型在回答中伪造。
+    后端只把它们转换为 Actor.confirmed，具体识单建单还会在事务内再次校验并核销令牌。
     """
     sessionId: str = Field(..., min_length=1, max_length=64)  # 会话ID
     message: str = Field(..., min_length=1, max_length=2000)  # 用户发送的消息(限长防滥用)

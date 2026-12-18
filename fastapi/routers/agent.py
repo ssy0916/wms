@@ -1,13 +1,54 @@
 """
-仓储多 Agent 路由
+仓储多 Agent 的 HTTP/SSE 接口层：连接 Web 请求、Agent 运行图、事件流和聊天持久化。
 
-6个接口
+==================== 1. 六个接口 ====================
 - GET    /agent/                        服务探活
-- GET    /agent/agents                  Agent团队清单
+- GET    /agent/agents                  Agent 团队清单
 - POST   /agent/chat                    SSE 流式聊天
 - GET    /agent/sessions                当前用户会话列表
-- GET    /agent/messages?sessionId=     会话内全部消息
-- DELETE /agent/session/{session_id}    删除会话及对应的消息
+- GET    /agent/messages?sessionId=     会话消息与执行时间线
+- DELETE /agent/session/{session_id}    删除会话及消息
+
+==================== 2. 一次 POST /agent/chat 的完整过程 ====================
+（1）LoginUserDep 校验 JWT，并回查数据库中的账号状态与实时角色；
+（2）按 sessionId + user_id 校验会话归属，避免横向越权；
+（3）先保存本轮 user 消息，再读取该会话的 user/assistant 历史；
+（4）校验人工确认令牌，构造不可信模型参数之外的 AgentActor；
+（5）关闭请求级 DB Session，避免长 SSE 占用事务和 SQLite 写锁；
+（6）stream_chat 创建本轮 Queue、主管 Agent 和后台消费 Task；
+（7）把主管事件与专家内部事件合并，按发生顺序写为 SSE；
+（8）正常结束后保存 assistant 全文和步骤最终态，发送 done。
+
+==================== 3. 为什么需要 asyncio.Queue ====================
+main_agent.astream 本身能产出主管的消息流，但专家的 agent_start/tool/agent_done 发生在
+被包装工具的更深层。如果只在路由层逐条读取主管流，就拿不到专家内部的实时进度。
+本文件创建一个后台 Task 消费主管流，专家包装工具也会向同一个 Queue 写事件，路由层只需
+持续 events.get()，就能把两条来源合并成一条有统一时序的输出流。
+
+这里的 Queue 是每轮请求独立的“进程内异步事件通道”，不是持久化消息队列，也不跨进程。
+put_nowait 不阻塞生产者；当前实现没有 Queue 容量上限，这是高负载下可继续改进的背压点。
+
+==================== 4. SSE 协议与前端渲染 ====================
+每帧格式：event: 类型 + data: JSON + 空行。
+- step：plan、dispatch、agent_start、tool、agent_done、summary；
+- token：主管最终回答的文本增量，不负责展示中间思考；
+- done：整轮耗时、参与专家和工具调用数；
+- error：模型、工具、超时或持久化异常的可读提示。
+
+步骤 running/done 共用 seq，前端据此覆盖状态而不是重复追加。plan 帧在进入模型流之前
+就返回，使用户立即获得反馈，但源码本身不承诺任何未经测量的固定首帧毫秒数。
+
+==================== 5. 可靠性与资源清理 ====================
+- agent_chat_timeout_seconds 是整轮绝对截止时间，不是每个工具独立计时；
+- agent_max_steps 限制事件步骤数，降低模型反复调度导致失控的风险；
+- 客户端断开或生成器异常都会进入 finally，取消后台 Task 并等待退出；
+- 最后 reset ContextVar，防止真实用户身份残留到后续任务；
+- StreamingResponse 禁止缓存与 Nginx 缓冲，否则“流式”可能退化为结束后一次返回。
+
+==================== 6. Context Engineering 与当前边界 ====================
+主管历史来自数据库消息，专家内部上下文由 agents.py 隔离。当前历史是全量读取，尚无
+Token 预算、历史摘要和检索式记忆；生产化还需要更完善的 Agent 路由/工具调用评测、
+限流、结构化日志和跨进程事件方案。
 """
 
 # 标准库: 异步队列 / SSE JSON 序列化 / 高精度计时 / 落库时间
@@ -80,7 +121,27 @@ def _normalize_steps(steps: list | None) -> list:
 
 # ================ 流式响应生成器 ==================
 async def stream_chat(session_id: str, messages: list, actor: AgentActor):
-    """SSE 流式对话: 后台消费主管流, 单点 await 统一事件队列按发生时序写出。"""
+    """执行一轮主管 Agent，并把内外层事件统一编码为 SSE。
+
+    参数：
+    - session_id：仅用于 assistant 消息与步骤时间线落库，不由模型生成权限身份；
+    - messages：当前会话的 user/assistant 历史，最后一条是本轮用户问题；
+    - actor：JWT 对应的真实用户、会话与确认状态，通过 ContextVar 传入工具 guard。
+
+    并发模型：_consume_main 在后台 Task 中读取主管 astream，专家包装工具同时向 events 写入
+    内部步骤；当前 async generator 是唯一消费者，负责排序、编号、生成帧和持久化。
+    这种模式把“Agent 生产事件”和“HTTP 消费事件”解耦，避免为了等待主管流而错过专家进度。
+
+    步骤编号：seq 是单调递增的 SSE 展示编号；key_seq 保证专家同一步的 running/done 共号；
+    dispatch_map 用主管 tool_call_id 关联分派开始和 ToolMessage 回交；steps_map 保存最终态，
+    排序后整体存入 ChatMessage.steps，供无模型调用的历史回放。
+
+    文本边界：只有主管最终 AIMessageChunk.content 进入 answer_parts 和 token 帧；专家最终文本
+    是主管工具结果，不直接作为 token 输出。这样用户看到的是主管整合后的一份答案。
+
+    收尾语义：正常收到 end 哨兵后才保存 assistant 并发送 done；超时、步骤超限、模型异常或
+    保存失败发送 error。无论哪条路径，finally 都取消后台 Task、等待清理并 reset 身份上下文。
+    """
     context_token = set_agent_context(actor)  # 真实登录身份注入本轮全部工具调用
     events: asyncio.Queue = asyncio.Queue()       # 统一事件队列(主管外层 + 专家内部)
     main_agent = build_main_agent(events)         # 每轮动态构建主管(闭包捕获本轮队列)
@@ -250,8 +311,20 @@ def list_agents(login_user: LoginUserDep):
 
 @router.post("/chat")
 def chat(body: ChatRequest, login_user: LoginUserDep, db: DbDep):
-    """
-    SSE 流式聊天: 将用户消息写入数据库 -> 历史消息作为多轮上下文 -> 流式返回协同流程和最终答复
+    """创建 SSE 响应：先持久化用户消息与历史，再启动独立的事件生成器。
+
+    会话安全：只比较 sessionId 不够，因为标识可能被猜测或复用；已存在会话必须核对 user_id。
+    消息接口和删除接口也执行相同归属校验，形成完整的会话级横向越权防护。
+
+    多轮上下文：这里从数据库按 message_id 正序构造 messages，而不是依赖 LLM 客户端记忆。
+    当前只选 user/assistant，不把历史 tool/step 事件重新塞给主管，避免执行时间线占用对话上下文。
+
+    数据库生命周期：DbDep 的请求 Session 在返回 StreamingResponse 前显式关闭；SSE 期间由
+    stream_chat 在最终落库时重新创建短 Session。否则一个可能持续 120 秒的响应会一直占用
+    连接和事务，尤其容易影响 SQLite 写入。
+
+    身份与确认：role 来自登录依赖的数据库实时值，confirmed 来自服务端令牌校验；两者都
+    不接受模型参数。StreamingResponse 返回后，真正的 Agent 执行发生在异步生成器中。
     """
     session = db.get(ChatSession, body.sessionId)
     if session and session.user_id != login_user.userId:
